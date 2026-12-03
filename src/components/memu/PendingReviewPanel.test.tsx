@@ -23,6 +23,31 @@ afterEach(() => {
 });
 
 describe('PendingReviewPanel', () => {
+  it('shows the latest agent edit and lists removals without a restore action', async () => {
+    transport.invoke.mockResolvedValue({
+      items: [{ id: 'memory:m1', summary: 'Kept fact', previous_summary: 'Old wording' }],
+      categories: [{ id: 'category:c1', label: 'Field notes', summary: 'Cites [M41]', previous_summary: 'Cited [M42]' }],
+      soul_summaries: [], summaries_revision: 1,
+      recent_removals: [{ memory_id: 'm2', memory_ref: 42 }],
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const [before, after] = container.querySelectorAll('textarea');
+      expect(before.value).toBe('Old wording');
+      expect(before.readOnly).toBe(true);
+      expect(after.value).toBe('Kept fact');
+      expect(after.readOnly).toBe(false);
+      expect(container.querySelector('details')?.textContent).toContain('[M42]');
+      expect(container.querySelector('details button')).toBeNull();
+      expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Previous summary"]')?.value).toBe('Cited [M42]');
+      expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')?.value).toBe('Cites [M41]');
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('locks memory fields while Refresh is pending', async () => {
     const original = { items: [{ id: 'memory:m1', summary: 'Original fictional prose' }],
       categories: [], soul_summaries: [], summaries_revision: 1 };

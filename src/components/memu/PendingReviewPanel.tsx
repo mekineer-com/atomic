@@ -9,6 +9,7 @@ type MemoryReview = {
   id: string;
   memory_ref?: number | null;
   summary: string;
+  previous_summary?: string;
   memory_type: string;
   category_names?: string[];
   dossier_usages?: DossierUsage[];
@@ -39,6 +40,7 @@ type CategoryReview = {
   id: string;
   summary: string;
   approved_summary?: string | null;
+  previous_summary?: string | null;
   label?: string;
   description?: string | null;
   approved_description?: string | null;
@@ -64,6 +66,7 @@ type PendingReviews = {
   categories: CategoryReview[];
   soul_summaries: SoulSummaryReview[];
   summaries_revision: number;
+  recent_removals?: { memory_id: string; memory_ref: number | null }[];
 };
 
 type SummaryScrollPosition = { approved: number; draft: number };
@@ -273,6 +276,14 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
         >
           <section className="space-y-3">
             <h3 className="font-medium text-[var(--color-text-primary)]">Memories</h3>
+            {!!reviews.recent_removals?.length && (
+              <details className="rounded border border-[var(--color-border)] p-3 text-sm">
+                <summary>Recently removed by your Soul ({reviews.recent_removals.length})</summary>
+                <p className="mt-2 break-words text-[var(--color-text-secondary)]">
+                  {reviews.recent_removals.map(({ memory_id, memory_ref }) => memory_ref == null ? memory_id : `[M${memory_ref}]`).join(', ')}
+                </p>
+              </details>
+            )}
             {reviews.items.map((item) => (
               <MemoryRow
                 key={item.id}
@@ -403,7 +414,18 @@ function MemoryRow({
           </span>
         )}
       </div>
-      <textarea readOnly={disabled || busy} className="min-h-28 w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm" value={summary} onChange={(e) => setSummary(e.target.value)} />
+      <div className={item.previous_summary !== undefined ? 'grid gap-2 lg:grid-cols-2' : ''}>
+        {item.previous_summary !== undefined && (
+          <label className="block text-sm">
+            Before
+            <textarea readOnly className="block min-h-28 w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm" value={item.previous_summary} />
+          </label>
+        )}
+        <label className="block text-sm">
+          {item.previous_summary !== undefined && 'After'}
+          <textarea aria-label={item.previous_summary === undefined ? 'Memory summary' : undefined} readOnly={disabled || busy} className="block min-h-28 w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm" value={summary} onChange={(e) => setSummary(e.target.value)} />
+        </label>
+      </div>
       <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
         {item.memory_ref && <span className="font-medium text-[var(--color-text-secondary)]">M{item.memory_ref}</span>}
         <DossierUsageLinks usages={item.dossier_usages} />
@@ -443,6 +465,7 @@ function GeneratedSummaryRow({
   const [title, setTitle] = useState(review.label ?? '');
   const [description, setDescription] = useState(review.description ?? '');
   const [busy, setBusy] = useState(false);
+  const previousUnapproved = kind === 'category' && review.approved_summary == null ? review.previous_summary : null;
   const edited = summary !== review.summary
     || (kind === 'category' && title !== (review.label ?? ''))
     || (kind === 'category' && description !== (review.description ?? ''));
@@ -512,7 +535,7 @@ function GeneratedSummaryRow({
         </div>
       ) : <div className="mb-2 text-sm font-medium">{review.label ?? review.id}</div>}
       <div className="grid gap-2 md:grid-cols-2">
-        <textarea readOnly aria-label="Approved summary" data-summary-comparison ref={(node) => { if (node) node.scrollTop = scrollPosition.approved; }} onFocus={(event) => fitSummary(event.currentTarget)} onScroll={(event) => { scrollPosition.approved = event.currentTarget.scrollTop; }} className="min-h-[21rem] overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] text-[var(--color-text-secondary)] focus:overflow-y-auto" value={review.approved_summary ?? ''} />
+        <textarea readOnly aria-label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} data-summary-comparison ref={(node) => { if (node) node.scrollTop = scrollPosition.approved; }} onFocus={(event) => fitSummary(event.currentTarget)} onScroll={(event) => { scrollPosition.approved = event.currentTarget.scrollTop; }} className="min-h-[21rem] overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] text-[var(--color-text-secondary)] focus:overflow-y-auto" value={review.approved_summary ?? previousUnapproved ?? ''} />
         <textarea readOnly={disabled} aria-label="Proposed summary" data-summary-comparison ref={(node) => { if (node) node.scrollTop = scrollPosition.draft; }} onFocus={(event) => fitSummary(event.currentTarget)} onInput={(event) => fitSummary(event.currentTarget)} onScroll={(event) => { scrollPosition.draft = event.currentTarget.scrollTop; }} className="min-h-[21rem] overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] focus:overflow-y-auto" value={summary} onChange={(e) => setSummary(e.target.value)} />
       </div>
       {kind === 'category' && Boolean(review.citations?.length) && (

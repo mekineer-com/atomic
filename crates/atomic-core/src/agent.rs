@@ -140,7 +140,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
                 "properties": {
                     "atom_id": {
                         "type": "string",
-                        "description": "The ID of the atom to retrieve"
+                        "description": "The ID of the atom to retrieve. In OpenAlma, use memory-ref:M42 to open the memory cited as [M42]."
                     },
                     "offset": {
                         "type": "integer",
@@ -240,6 +240,17 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
     ];
     if memu_backed {
         tools.retain(|tool| tool.name != "create_atom");
+        tools.push(ToolDefinition::new(
+            "delete_memory",
+            "Permanently remove a memory and its older versions. Only use during memory cleanup the user has requested. Keep distinct facts in the surviving memory and update dossier citations first. Don't discard a filing the keeper still needs. The removal appears in Approvals.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "atom_id": {"type": "string", "description": "The memory: ID of the duplicate to remove"}
+                },
+                "required": ["atom_id"]
+            }),
+        ));
     }
     tools
 }
@@ -470,6 +481,9 @@ struct MemuNode {
     summaries_revision: Option<i64>,
     #[serde(default)]
     summary: String,
+    memory_ref: Option<i64>,
+    #[serde(default)]
+    dossier_usages: Vec<MemuDossierUsage>,
     #[serde(default)]
     memory_type: Option<String>,
     #[serde(default)]
@@ -484,6 +498,13 @@ struct MemuNode {
     category_names: Vec<String>,
     #[serde(default)]
     score: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemuDossierUsage {
+    id: String,
+    name: String,
+    cited: bool,
 }
 
 fn is_memu_id(atom_id: &str) -> bool {
@@ -533,6 +554,13 @@ fn slice_text(content: &str, offset: usize, limit: usize) -> String {
 
 fn render_memu_node(node: &MemuNode) -> String {
     let mut lines = vec![format!("kind: {}", node.kind), format!("id: {}", node.id)];
+    if let Some(reference) = node.memory_ref {
+        lines.push(format!("Dossier citation: [M{reference}]"));
+    }
+    for dossier in &node.dossier_usages {
+        let usage = if dossier.cited { "Cited in" } else { "Filed in (not cited)" };
+        lines.push(format!("{usage}: {} ({})", dossier.name, dossier.id));
+    }
     if let Some(memory_type) = node
         .memory_type
         .as_deref()
@@ -817,11 +845,14 @@ async fn execute_get_atom(
     limit: usize,
     scope_tag_ids: &[String],
     memu_tool_config: Option<&MemuToolConfig>,
-) -> Result<Option<String>, String> {
-    if let Some(config) = memu_tool_config.filter(|_| is_memu_id(atom_id)) {
+) -> Result<Option<(String, String)>, String> {
+    if let Some(config) = memu_tool_config.filter(|_| is_memu_id(atom_id) || atom_id.starts_with("memory-ref:")) {
         return Ok(fetch_memu_node(config, atom_id)
             .await?
-            .map(|node| slice_text(&render_memu_node(&node), offset, limit)));
+            .map(|node| {
+                let content = slice_text(&render_memu_node(&node), offset, limit);
+                (node.id, content)
+            }));
     }
     if !atom_matches_scope(storage, atom_id, scope_tag_ids).await? {
         return Err(format!(
@@ -837,7 +868,7 @@ async fn execute_get_atom(
         return Ok(None);
     };
 
-    Ok(Some(slice_text(&content, offset, limit)))
+    Ok(Some((atom_id.to_string(), slice_text(&content, offset, limit))))
 }
 
 fn parse_optional_string_arg(args: &serde_json::Value, key: &str) -> Option<String> {
@@ -990,6 +1021,49 @@ impl From<String> for EditAtomError {
     fn from(error: String) -> Self {
         Self::Failed(error)
     }
+}
+
+async fn execute_delete_memory(
+    atom_id: &str,
+    config: Option<&MemuToolConfig>,
+) -> Result<(), EditAtomError> {
+    let config = config.ok_or_else(|| "Memory deletion requires an OpenAlma sitting".to_string())?;
+    if !atom_id.starts_with("memory:") {
+        return Err("Only a memory: ID can be deleted".to_string().into());
+    }
+    let node = fetch_memu_node(config, atom_id).await?
+        .filter(|node| node.id == atom_id)
+        .ok_or_else(|| "Memory not found".to_string())?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let response = client
+        .delete(format!("{}/memory/{}/agent-removal", config.base_url, node.id))
+        .query(&[
+            ("user_id", config.user_id.as_str()),
+            ("soul_id", config.soul_id.as_str()),
+            ("displayed_summary", node.summary.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_connect() {
+                EditAtomError::Failed(e.to_string())
+            } else {
+                EditAtomError::OutcomeUnknown(e.to_string())
+            }
+        })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let detail = format!("memU delete failed ({status}): {}", response.text().await.unwrap_or_default());
+    Err(if status.is_server_error() {
+        EditAtomError::OutcomeUnknown(detail)
+    } else {
+        EditAtomError::Failed(detail)
+    })
 }
 
 async fn execute_edit_atom(
@@ -1158,8 +1232,8 @@ fn chat_identity(memu_tool_config: Option<&MemuToolConfig>) -> (String, &'static
 
 fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuToolConfig>) -> String {
     let (intro, guidelines) = chat_identity(memu_tool_config);
-    let write_tools = if memu_tool_config.is_some() { "edit_atom" } else { "create_atom or edit_atom" };
-    let write_action = if memu_tool_config.is_some() { "modify" } else { "create or modify" };
+    let write_tools = if memu_tool_config.is_some() { "edit_atom or delete_memory" } else { "create_atom or edit_atom" };
+    let write_action = if memu_tool_config.is_some() { "modify an atom or clean up memories" } else { "create or modify an atom" };
     let creation = if memu_tool_config.is_some() { "" } else {
         "- When you create a new atom, include [[atom_id]] in the final response so the user can open it\n"
     };
@@ -1170,7 +1244,7 @@ fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuTool
 
 {guidelines}:
 - Use search_atoms to find relevant information before answering, unless another available tool more directly addresses the user's request
-- Only call {write_tools} when the user explicitly asks you to {write_action} an atom
+- Only call {write_tools} when the user explicitly asks you to {write_action}
 - Prefer targeted edit_atom operations. Use replace_all only for intentional full-content replacement
 {creation}- If the initial search doesn't find enough, try different search queries
 - When you find relevant information, cite the exact [N] marker shown in the tool result; never renumber it
@@ -2103,7 +2177,7 @@ impl ChatToolSession {
                 return Err("This tool call ID already identifies a different request".to_string());
             }
         }
-        if tool_name == "edit_atom" {
+        if matches!(tool_name, "edit_atom" | "delete_memory") {
             if let Some(index) = self.tool_calls_record[..self.restored_call_count]
                 .iter()
                 .position(|record| {
@@ -2254,14 +2328,14 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some(content)) => {
+                    Ok(Some((resolved_id, content))) => {
                         let citation_index = self.add_citation(
-                            atom_id.to_string(),
+                            resolved_id.clone(),
                             None,
                             content.chars().take(200).collect(),
                         );
                         (
-                            format!("[{}] (atom_id: {})\n{}", citation_index, atom_id, content),
+                            format!("[{}] (atom_id: {})\n{}", citation_index, resolved_id, content),
                             1,
                             false,
                         )
@@ -2399,6 +2473,17 @@ impl ChatToolSession {
                             0,
                             true,
                         )
+                    }
+                }
+            }
+            "delete_memory" => {
+                let atom_id = tool_args["atom_id"].as_str().unwrap_or("");
+                match execute_delete_memory(atom_id, self.memu_tool_config.as_ref()).await {
+                    Ok(()) => (format!("Removed {atom_id}"), 1, false),
+                    Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
+                    Err(EditAtomError::OutcomeUnknown(error)) => {
+                        outcome_unknown = true;
+                        (format!("Delete outcome unknown: {error}. Do not repeat this deletion."), 0, true)
                     }
                 }
             }
@@ -3712,6 +3797,31 @@ mod tests {
             assert_eq!(pair[1]["role"], "tool");
             assert_eq!(pair[1]["tool_call_id"], pair[0]["tool_calls"][0]["id"]);
         }
+    }
+
+    #[tokio::test]
+    async fn atomic_delete_uses_scoped_snapshot_and_preserves_citation_conflict() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path, query_param}};
+        let server = MockServer::start().await;
+        let config = MemuToolConfig {
+            base_url: server.uri(),
+            user_id: "TestOwner".into(),
+            soul_id: "TestSoul".into(),
+        };
+        Mock::given(method("GET")).and(path("/memory/memory:m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "memory:m1", "summary": "Duplicate fictional fact"
+            }))).expect(1).mount(&server).await;
+        Mock::given(method("DELETE")).and(path("/memory/memory:m1/agent-removal"))
+            .and(query_param("user_id", "TestOwner"))
+            .and(query_param("soul_id", "TestSoul"))
+            .and(query_param("displayed_summary", "Duplicate fictional fact"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "detail": {"dossiers": [{"id": "category:c1", "ref": "[M42]"}]}
+            }))).expect(1).mount(&server).await;
+        let result = execute_delete_memory("memory:m1", Some(&config)).await;
+        assert!(matches!(result, Err(EditAtomError::Failed(message))
+            if message.contains("category:c1") && message.contains("[M42]")));
     }
 
     #[tokio::test]
@@ -6097,7 +6207,7 @@ mod tests {
         .await
         .expect("parent scope admits child-tagged atom")
         .expect("atom exists");
-        assert!(allowed.contains("Pelicans dive for fish."));
+        assert!(allowed.1.contains("Pelicans dive for fish."));
 
         let refused = execute_get_atom(
             &core.storage,
@@ -6177,20 +6287,28 @@ mod tests {
         assert!(prompt.contains("You are with TestOwner in the app Atomic"));
         assert!(prompt.contains("In Atomic, TestOwner is the user."));
         assert!(prompt.contains("Guidelines for Atomic:"));
-        assert!(prompt.contains("Only call edit_atom when"));
+        assert!(prompt.contains("Only call edit_atom or delete_memory when"));
+        assert!(get_tools(true).iter().any(|tool| tool.name == "delete_memory"));
+        assert!(!get_tools(false).iter().any(|tool| tool.name == "delete_memory"));
         assert!(!prompt.contains("create_atom"));
         assert!(!prompt.contains("helpful AI assistant"));
     }
 
     #[test]
     fn memu_node_to_atom_uses_stable_category_ids() {
-        let atom = memu_node_to_atom(MemuNode {
+        let node = MemuNode {
             id: "memory:m1".to_string(),
             kind: "memory".to_string(),
             label: "Memory".to_string(),
             description: String::new(),
             summaries_revision: None,
             summary: "Summary".to_string(),
+            memory_ref: Some(42),
+            dossier_usages: vec![MemuDossierUsage {
+                id: "category:c2".to_string(),
+                name: "Sketches".to_string(),
+                cited: true,
+            }],
             memory_type: Some("episode".to_string()),
             happened_at: None,
             created_at: None,
@@ -6198,7 +6316,11 @@ mod tests {
             category_ids: vec!["c1".to_string()],
             category_names: vec!["Core".to_string()],
             score: None,
-        });
+        };
+        let rendered = render_memu_node(&node);
+        assert!(rendered.contains("Dossier citation: [M42]"));
+        assert!(rendered.contains("Cited in: Sketches (category:c2)"));
+        let atom = memu_node_to_atom(node);
 
         assert_eq!(atom.tags[0].id, "category:c1");
         assert_eq!(atom.tags[0].name, "Core");
