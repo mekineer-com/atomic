@@ -332,9 +332,12 @@ describe('PendingReviewPanel', () => {
 
   it.each([false, true])('handles a memory deleted elsewhere without losing a dirty draft (%s)', async (dirty) => {
     const onStale = vi.fn();
-    transport.invoke.mockResolvedValue({
+    transport.invoke.mockResolvedValueOnce({
       items: [{ id: 'memory:m1', summary: 'pending memory', memory_type: 'knowledge' }],
       categories: [], soul_summaries: [], summaries_revision: 1,
+    }).mockResolvedValueOnce({
+      items: [], categories: [], soul_summaries: [], summaries_revision: 1,
+      recent_removals: [{ memory_id: 'm1', memory_ref: 42 }],
     });
     const container = document.createElement('div');
     const root = createRoot(container);
@@ -350,14 +353,17 @@ describe('PendingReviewPanel', () => {
       await act(async () => { transport.listeners.get('memu-memory-deleted')?.({ id: 'memory:other' }); });
       expect(container.querySelector('textarea')).not.toBeNull();
       expect(onStale).not.toHaveBeenCalled();
-      await act(async () => { transport.listeners.get('memu-memory-deleted')?.({ id: 'memory:m1' }); });
+      await act(async () => { transport.listeners.get('memu-memory-deleted')?.({ id: 'memory:m1', by_agent: true }); });
       if (dirty) {
         expect(textarea.value).toBe('local draft');
         expect(textarea.readOnly).toBe(true);
         expect(onStale).toHaveBeenCalledOnce();
+        expect(transport.invoke).toHaveBeenCalledTimes(1);
       } else {
         expect(container.querySelector('textarea')).toBeNull();
         expect(onStale).not.toHaveBeenCalled();
+        expect(container.querySelector('details')?.textContent).toContain('[M42]');
+        expect(transport.invoke).toHaveBeenCalledTimes(2);
       }
     } finally {
       await act(async () => { root.unmount(); });

@@ -530,6 +530,7 @@ pub async fn delete_memory(
                 id,
                 user_id: config.user_id.clone(),
                 soul_id: config.soul_id.clone(),
+                by_agent: false,
             });
             HttpResponse::Ok().json(body)
         }

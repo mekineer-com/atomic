@@ -92,6 +92,11 @@ pub enum ChatEvent {
         conversation_id: String,
         atom: AtomWithTags,
     },
+    MemuMemoryDeleted {
+        id: String,
+        user_id: String,
+        soul_id: String,
+    },
     /// Embedding/tagging pipeline event for an atom mutated by a chat tool
     AtomPipelineEvent {
         conversation_id: String,
@@ -246,9 +251,10 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "atom_id": {"type": "string", "description": "The memory: ID of the duplicate to remove"}
+                    "atom_id": {"type": "string", "description": "The memory: ID of the duplicate to remove"},
+                    "updated_at": {"type": "string", "description": "Copy updated_at from the get_atom result you reviewed"}
                 },
-                "required": ["atom_id"]
+                "required": ["atom_id", "updated_at"]
             }),
         ));
     }
@@ -580,6 +586,9 @@ fn render_memu_node(node: &MemuNode) -> String {
     }
     if let Some(created_at) = node.created_at.as_deref().filter(|value| !value.is_empty()) {
         lines.push(format!("created_at: {}", created_at));
+    }
+    if let Some(updated_at) = &node.updated_at {
+        lines.push(format!("updated_at: {updated_at}"));
     }
     let summary = node.summary.trim();
     if !summary.is_empty() {
@@ -1025,6 +1034,7 @@ impl From<String> for EditAtomError {
 
 async fn execute_delete_memory(
     atom_id: &str,
+    updated_at: &str,
     config: Option<&MemuToolConfig>,
 ) -> Result<(), EditAtomError> {
     let config = config.ok_or_else(|| "Memory deletion requires an OpenAlma sitting".to_string())?;
@@ -1034,6 +1044,9 @@ async fn execute_delete_memory(
     let node = fetch_memu_node(config, atom_id).await?
         .filter(|node| node.id == atom_id)
         .ok_or_else(|| "Memory not found".to_string())?;
+    if updated_at.is_empty() || node.updated_at.as_deref() != Some(updated_at) {
+        return Err("Memory changed or its updated_at is missing. Read it with get_atom before deleting.".to_string().into());
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -2478,8 +2491,19 @@ impl ChatToolSession {
             }
             "delete_memory" => {
                 let atom_id = tool_args["atom_id"].as_str().unwrap_or("");
-                match execute_delete_memory(atom_id, self.memu_tool_config.as_ref()).await {
-                    Ok(()) => (format!("Removed {atom_id}"), 1, false),
+                let updated_at = tool_args["updated_at"].as_str().unwrap_or("");
+                let config = self.memu_tool_config.as_ref();
+                match execute_delete_memory(atom_id, updated_at, config).await {
+                    Ok(()) => {
+                        if let Some(config) = config {
+                            (self.on_event)(ChatEvent::MemuMemoryDeleted {
+                                id: atom_id.to_string(),
+                                user_id: config.user_id.clone(),
+                                soul_id: config.soul_id.clone(),
+                            });
+                        }
+                        (format!("Removed {atom_id}"), 1, false)
+                    }
                     Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
                     Err(EditAtomError::OutcomeUnknown(error)) => {
                         outcome_unknown = true;
@@ -3810,8 +3834,9 @@ mod tests {
         };
         Mock::given(method("GET")).and(path("/memory/memory:m1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id": "memory:m1", "summary": "Duplicate fictional fact"
-            }))).expect(1).mount(&server).await;
+                "id": "memory:m1", "summary": "Duplicate fictional fact",
+                "updated_at": "2026-01-01T00:00:01+00:00"
+            }))).expect(2).mount(&server).await;
         Mock::given(method("DELETE")).and(path("/memory/memory:m1/agent-removal"))
             .and(query_param("user_id", "TestOwner"))
             .and(query_param("soul_id", "TestSoul"))
@@ -3819,7 +3844,9 @@ mod tests {
             .respond_with(ResponseTemplate::new(409).set_body_json(json!({
                 "detail": {"dossiers": [{"id": "category:c1", "ref": "[M42]"}]}
             }))).expect(1).mount(&server).await;
-        let result = execute_delete_memory("memory:m1", Some(&config)).await;
+        let stale = execute_delete_memory("memory:m1", "2026-01-01T00:00:00+00:00", Some(&config)).await;
+        assert!(matches!(stale, Err(EditAtomError::Failed(message)) if message.contains("Memory changed")));
+        let result = execute_delete_memory("memory:m1", "2026-01-01T00:00:01+00:00", Some(&config)).await;
         assert!(matches!(result, Err(EditAtomError::Failed(message))
             if message.contains("category:c1") && message.contains("[M42]")));
     }
@@ -6312,7 +6339,7 @@ mod tests {
             memory_type: Some("episode".to_string()),
             happened_at: None,
             created_at: None,
-            updated_at: None,
+            updated_at: Some("2026-01-01T00:00:01+00:00".to_string()),
             category_ids: vec!["c1".to_string()],
             category_names: vec!["Core".to_string()],
             score: None,
@@ -6320,6 +6347,7 @@ mod tests {
         let rendered = render_memu_node(&node);
         assert!(rendered.contains("Dossier citation: [M42]"));
         assert!(rendered.contains("Cited in: Sketches (category:c2)"));
+        assert!(rendered.contains("updated_at: 2026-01-01T00:00:01+00:00"));
         let atom = memu_node_to_atom(node);
 
         assert_eq!(atom.tags[0].id, "category:c1");

@@ -347,6 +347,7 @@ pub enum ServerEvent {
         id: String,
         user_id: String,
         soul_id: String,
+        by_agent: bool,
     },
 
     /// The per-DB `dashboard.featured_report_id` pointer changed.
@@ -601,6 +602,9 @@ impl ServerEvent {
                 soul_id: owner.as_ref().map(|(_, soul_id)| soul_id.clone()),
                 database_id: Some(database_id),
             },
+            atomic_core::ChatEvent::MemuMemoryDeleted { id, user_id, soul_id } => {
+                Self::MemuMemoryDeleted { id, user_id, soul_id, by_agent: true }
+            }
             atomic_core::ChatEvent::AtomPipelineEvent { event, .. } => {
                 Self::from(event).with_database_id(database_id)
             }

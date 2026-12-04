@@ -28,9 +28,9 @@ describe('normalizeServerEvent', () => {
     });
   });
 
-  it('normalizes scoped memory deletion', () => {
+  it.each([false, true])('normalizes scoped memory deletion (by agent: %s)', (by_agent) => {
     expect(normalizeServerEvent({
-      type: 'MemuMemoryDeleted', id: 'memory:m1', user_id: 'owner', soul_id: 'soul',
-    })).toEqual({ event: 'memu-memory-deleted', payload: { id: 'memory:m1' } });
+      type: 'MemuMemoryDeleted', id: 'memory:m1', user_id: 'owner', soul_id: 'soul', by_agent,
+    })).toEqual({ event: 'memu-memory-deleted', payload: { id: 'memory:m1', by_agent } });
   });
 });

@@ -221,7 +221,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
     }));
   }), [markStale]);
 
-  useEffect(() => getTransport().subscribe<{ id: string }>('memu-memory-deleted', ({ id }) => {
+  useEffect(() => getTransport().subscribe<{ id: string; by_agent?: boolean }>('memu-memory-deleted', ({ id, by_agent }) => {
     if (stale.current) return;
     reviewEvents.current += 1;
     const ownDelete = busyReviews.current.get(id) === true;
@@ -231,7 +231,8 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
     }
     setReviews((current) => ({ ...current, items: current.items.filter((item) => item.id !== id) }));
     useCanvasStore.getState().invalidateCanvasData();
-  }), [markStale]);
+    if (by_agent && !loading && dirtyReviews.current.size === 0 && busyReviews.current.size === 0) void loadReviews();
+  }), [loading, loadReviews, markStale]);
 
   const removeCategory = (id: string) => setReviews((r) => ({ ...r, categories: r.categories.filter((cat) => cat.id !== id) }));
   const acceptRevision = (revision: number) => {
@@ -417,7 +418,7 @@ function MemoryRow({
       <div className={item.previous_summary !== undefined ? 'grid gap-2 lg:grid-cols-2' : ''}>
         {item.previous_summary !== undefined && (
           <label className="block text-sm">
-            Before
+            Before last edit
             <textarea readOnly className="block min-h-28 w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm" value={item.previous_summary} />
           </label>
         )}
