@@ -605,6 +605,9 @@ impl ServerEvent {
             atomic_core::ChatEvent::MemuMemoryDeleted { id, user_id, soul_id } => {
                 Self::MemuMemoryDeleted { id, user_id, soul_id, by_agent: true }
             }
+            atomic_core::ChatEvent::MemuReviewsChanged { category_id, summaries_revision, pending, user_id, soul_id } => {
+                Self::MemuReviewsChanged { category_id, summaries_revision, pending, user_id, soul_id }
+            }
             atomic_core::ChatEvent::AtomPipelineEvent { event, .. } => {
                 Self::from(event).with_database_id(database_id)
             }

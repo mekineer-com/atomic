@@ -280,6 +280,11 @@ export function AtomReader({
   }, [cacheKey, fetchCurrentAtom, retire, tabId]);
 
   useEffect(() => {
+    if (atomId.startsWith('category:')) {
+      return getTransport().subscribe<{ category_id: string }>('memu-reviews-changed', change => {
+        if (change.category_id === atomId) void refreshAtom().catch(console.error);
+      });
+    }
     if (!atomId.startsWith('memory:')) return;
     return getTransport().subscribe<{ id: string }>('atom-updated', updated => {
       // WebSocket Atom payloads omit entity fields; detail remains their source of truth.

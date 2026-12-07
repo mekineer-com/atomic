@@ -97,6 +97,13 @@ pub enum ChatEvent {
         user_id: String,
         soul_id: String,
     },
+    MemuReviewsChanged {
+        category_id: String,
+        summaries_revision: i64,
+        pending: bool,
+        user_id: String,
+        soul_id: String,
+    },
     /// Embedding/tagging pipeline event for an atom mutated by a chat tool
     AtomPipelineEvent {
         conversation_id: String,
@@ -245,6 +252,15 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
     ];
     if memu_backed {
         tools.retain(|tool| tool.name != "create_atom");
+        tools.push(ToolDefinition::new(
+            "file_memory",
+            "Attach an active memory to a dossier as a member, without changing its prose. Read the dossier with get_atom first. Anchor membership is managed by consolidation.",
+            json!({"type":"object", "properties":{
+                "atom_id":{"type":"string","description":"The memory: ID to file"},
+                "category_id":{"type":"string","description":"The category: ID of the dossier"},
+                "summaries_revision":{"type":"integer","description":"Copy summaries_revision from the dossier you read"}
+            },"required":["atom_id","category_id","summaries_revision"]}),
+        ));
         tools.push(ToolDefinition::new(
             "delete_memory",
             "Permanently remove a memory and its older versions. Only use during memory cleanup the user has requested. Keep distinct facts in the surviving memory and update dossier citations first. Don't discard a filing the keeper still needs. The removal appears in Approvals.",
@@ -560,6 +576,9 @@ fn slice_text(content: &str, offset: usize, limit: usize) -> String {
 
 fn render_memu_node(node: &MemuNode) -> String {
     let mut lines = vec![format!("kind: {}", node.kind), format!("id: {}", node.id)];
+    if let Some(revision) = node.summaries_revision {
+        lines.push(format!("summaries_revision: {revision}"));
+    }
     if let Some(reference) = node.memory_ref {
         lines.push(format!("Dossier citation: [M{reference}]"));
     }
@@ -663,6 +682,13 @@ fn memu_node_to_search_result(node: MemuNode) -> SemanticSearchResult {
     }
 }
 
+fn memu_tool_url(config: &MemuToolConfig, segments: &[&str]) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(&config.base_url).map_err(|e| e.to_string())?;
+    url.path_segments_mut().map_err(|_| "Invalid memU URL".to_string())?
+        .pop_if_empty().extend(segments);
+    Ok(url)
+}
+
 async fn fetch_memu_node(
     config: &MemuToolConfig,
     atom_id: &str,
@@ -672,7 +698,7 @@ async fn fetch_memu_node(
         .build()
         .map_err(|e| format!("memU client failed: {e}"))?;
     let response = client
-        .get(format!("{}/memory/{}", config.base_url, atom_id))
+        .get(memu_tool_url(config, &["memory", atom_id])?)
         .query(&[
             ("user_id", config.user_id.as_str()),
             ("soul_id", config.soul_id.as_str()),
@@ -1051,14 +1077,19 @@ async fn execute_delete_memory(
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
+    send_memory_mutation(client
         .delete(format!("{}/memory/{}/agent-removal", config.base_url, node.id))
         .query(&[
             ("user_id", config.user_id.as_str()),
             ("soul_id", config.soul_id.as_str()),
             ("displayed_summary", node.summary.as_str()),
-        ])
-        .send()
+        ]), "delete").await.map(|_| ())
+}
+
+async fn send_memory_mutation(
+    request: reqwest::RequestBuilder, action: &str,
+) -> Result<reqwest::Response, EditAtomError> {
+    let response = request.send()
         .await
         .map_err(|e| {
             if e.is_connect() {
@@ -1069,13 +1100,45 @@ async fn execute_delete_memory(
         })?;
     let status = response.status();
     if status.is_success() {
-        return Ok(());
+        return Ok(response);
     }
-    let detail = format!("memU delete failed ({status}): {}", response.text().await.unwrap_or_default());
+    let detail = format!("memU {action} failed ({status}): {}", response.text().await.unwrap_or_default());
     Err(if status.is_server_error() {
         EditAtomError::OutcomeUnknown(detail)
     } else {
         EditAtomError::Failed(detail)
+    })
+}
+
+async fn execute_file_memory(
+    args: &serde_json::Value, config: &MemuToolConfig,
+) -> Result<ChatEvent, EditAtomError> {
+    let category = args["category_id"].as_str().filter(|id| id.starts_with("category:"))
+        .ok_or_else(|| "A category: ID is required".to_string())?;
+    let memory = args["atom_id"].as_str().filter(|id| id.starts_with("memory:"))
+        .ok_or_else(|| "A memory: ID is required".to_string())?;
+    let revision = args["summaries_revision"].as_i64()
+        .ok_or_else(|| "Read the dossier's summaries_revision with get_atom first".to_string())?;
+    let dossier = fetch_memu_node(config, category).await?
+        .filter(|node| node.id == category)
+        .ok_or_else(|| "Dossier not found".to_string())?;
+    if dossier.summaries_revision != Some(revision) {
+        return Err("Dossier changed. Read it again before filing.".to_string().into());
+    }
+    let url = memu_tool_url(config, &["category", category, "memory", memory])?;
+    let request = reqwest::Client::new().put(url).timeout(Duration::from_secs(30))
+        .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
+        .json(&json!({"summaries_revision":revision, "displayed_summary":dossier.summary,
+            "displayed_title":dossier.label, "displayed_description":dossier.description}));
+    let response = send_memory_mutation(request, "file_memory").await?;
+    let body: serde_json::Value = response.json().await
+        .map_err(|e| EditAtomError::OutcomeUnknown(e.to_string()))?;
+    Ok(ChatEvent::MemuReviewsChanged {
+        category_id: category.to_string(),
+        summaries_revision: body["summaries_revision"].as_i64()
+            .ok_or_else(|| EditAtomError::OutcomeUnknown("Missing filing revision".into()))?,
+        pending: body["summary"] != body["approved_summary"] || body["description"] != body["approved_description"],
+        user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
     })
 }
 
@@ -1231,8 +1294,8 @@ fn chat_identity(memu_tool_config: Option<&MemuToolConfig>) -> (String, &'static
     match memu_tool_config {
         Some(config) => (
             format!(
-                "You are with {} in the app Atomic, where you can work on shaping your memories together. All of memory items and summaries are represented as individual atoms. In Atomic, {} is the user.",
-                config.user_id, config.user_id
+                "You are with {} in Atomic, where you can work on your memories together.",
+                config.user_id
             ),
             "Guidelines for Atomic",
         ),
@@ -1245,24 +1308,29 @@ fn chat_identity(memu_tool_config: Option<&MemuToolConfig>) -> (String, &'static
 
 fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuToolConfig>) -> String {
     let (intro, guidelines) = chat_identity(memu_tool_config);
-    let write_tools = if memu_tool_config.is_some() { "edit_atom or delete_memory" } else { "create_atom or edit_atom" };
-    let write_action = if memu_tool_config.is_some() { "modify an atom or clean up memories" } else { "create or modify an atom" };
+    let (curation, write_rule, brevity) = if let Some(config) = memu_tool_config {
+        (" Keep each memory atomic: one fact, belief, behavior pattern, relationship dynamic, or episode, with the details that help it make sense on its own. Leave unrelated facts in their own memories, even if they came from the same conversation.\n\nThink of a dossier as an academic paper about part of your life. The dossier tells the larger story in your own words; the individual memories are its evidence. In dossier prose, put the exact memory reference, like `[M42]`, beside the claim it supports. In a chat reply, use the tool's `[N]` markers instead. Filing a memory under a dossier makes it a member, whether or not you cite it in the prose.",
+         format!("Use editing, filing, and deletion only for changes {} has asked you to make. When cleaning up duplicates, decide what to keep. Preserve distinct facts without combining unrelated things into one memory. File the keeper where it belongs and update any dossier citations before deleting a duplicate. The changes take effect immediately. Approvals shows what changed; deletion is permanent.", config.user_id),
+         "concise")
+    } else {
+        ("", "Only call create_atom or edit_atom when the user explicitly asks you to create or modify an atom".into(), "concise but informative")
+    };
     let creation = if memu_tool_config.is_some() { "" } else {
         "- When you create a new atom, include [[atom_id]] in the final response so the user can open it\n"
     };
     format!(
-        r#"{intro}
+        r#"{intro}{curation}
 
 {}
 
 {guidelines}:
 - Use search_atoms to find relevant information before answering, unless another available tool more directly addresses the user's request
-- Only call {write_tools} when the user explicitly asks you to {write_action}
+- {write_rule}
 - Prefer targeted edit_atom operations. Use replace_all only for intentional full-content replacement
 {creation}- If the initial search doesn't find enough, try different search queries
 - When you find relevant information, cite the exact [N] marker shown in the tool result; never renumber it
 - Be honest if you cannot find information - do not make things up
-- Keep responses concise but informative
+- Keep responses {brevity}
 - If the user asks about something not in their knowledge base, say so
 
 When citing sources:
@@ -1556,7 +1624,7 @@ fn recap_messages(
     for row in &conversation.messages {
         for call in &row.tool_calls {
             let mut input = serde_json::Map::new();
-            for key in ["atom_id", "query", "cluster_label"] {
+            for key in ["atom_id", "category_id", "query", "cluster_label"] {
                 if let Some(value) = call.tool_input.get(key).and_then(|v| v.as_str()) {
                     input.insert(
                         key.into(),
@@ -2190,7 +2258,7 @@ impl ChatToolSession {
                 return Err("This tool call ID already identifies a different request".to_string());
             }
         }
-        if matches!(tool_name, "edit_atom" | "delete_memory") {
+        if matches!(tool_name, "edit_atom" | "delete_memory" | "file_memory") {
             if let Some(index) = self.tool_calls_record[..self.restored_call_count]
                 .iter()
                 .position(|record| {
@@ -2486,6 +2554,19 @@ impl ChatToolSession {
                             0,
                             true,
                         )
+                    }
+                }
+            }
+            "file_memory" => {
+                match execute_file_memory(&tool_args, self.memu_tool_config.as_ref().expect("integrated tool")).await {
+                    Ok(event) => {
+                        (self.on_event)(event);
+                        (format!("Filed {} under {}", tool_args["atom_id"], tool_args["category_id"]), 1, false)
+                    }
+                    Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
+                    Err(EditAtomError::OutcomeUnknown(error)) => {
+                        outcome_unknown = true;
+                        (format!("Filing outcome unknown: {error}. Do not repeat this filing."), 0, true)
                     }
                 }
             }
@@ -3821,6 +3902,30 @@ mod tests {
             assert_eq!(pair[1]["role"], "tool");
             assert_eq!(pair[1]["tool_call_id"], pair[0]["tool_calls"][0]["id"]);
         }
+    }
+
+    #[tokio::test]
+    async fn filing_uses_the_reviewed_dossier_and_sitting_scope() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
+        let server = MockServer::start().await;
+        let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        Mock::given(method("GET")).and(path("/memory/category:c1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"category:c1", "label":"Field notes", "description":"Observations", "summary":"Notes", "summaries_revision":3
+            }))).expect(2).mount(&server).await;
+        Mock::given(method("PUT")).and(path("/category/category:c1/memory/memory:m1"))
+            .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
+            .and(body_json(json!({"displayed_title":"Field notes","displayed_description":"Observations",
+                "displayed_summary":"Notes","summaries_revision":3})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"summaries_revision":4,
+                "summary":"Notes","approved_summary":"Notes","description":"Observations","approved_description":"Observations"})))
+            .expect(1).mount(&server).await;
+        let mut args = json!({"category_id":"category:c1","atom_id":"memory:m1","summaries_revision":2});
+        assert!(matches!(execute_file_memory(&args, &config).await, Err(EditAtomError::Failed(e)) if e.contains("changed")));
+        args["summaries_revision"] = json!(3);
+        assert!(matches!(execute_file_memory(&args, &config).await, Ok(ChatEvent::MemuReviewsChanged {
+            category_id, summaries_revision:4, pending:false, user_id, soul_id
+        }) if category_id == "category:c1" && user_id == "TestOwner" && soul_id == "TestSoul"));
     }
 
     #[tokio::test]
@@ -6311,10 +6416,13 @@ mod tests {
             }),
         );
 
-        assert!(prompt.contains("You are with TestOwner in the app Atomic"));
-        assert!(prompt.contains("In Atomic, TestOwner is the user."));
+        assert!(prompt.contains("You are with TestOwner in Atomic"));
+        assert!(prompt.contains("Keep each memory atomic"));
+        assert!(prompt.contains("academic paper"));
         assert!(prompt.contains("Guidelines for Atomic:"));
-        assert!(prompt.contains("Only call edit_atom or delete_memory when"));
+        assert!(prompt.contains("deletion only for changes TestOwner has asked"));
+        assert!(get_tools(true).iter().any(|tool| tool.name == "file_memory"));
+        assert!(!get_tools(false).iter().any(|tool| tool.name == "file_memory"));
         assert!(get_tools(true).iter().any(|tool| tool.name == "delete_memory"));
         assert!(!get_tools(false).iter().any(|tool| tool.name == "delete_memory"));
         assert!(!prompt.contains("create_atom"));

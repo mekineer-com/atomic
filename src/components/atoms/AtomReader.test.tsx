@@ -782,6 +782,24 @@ describe.each(['memory', 'category'])('AtomReader %s link draft protection', kin
     return textarea;
   };
 
+  if (kind === 'category') it('shows a chat filing without overwriting the open dossier draft', async () => {
+    const updated = originalValue();
+    transport.invoke.mockResolvedValueOnce({ ...updated, members: [] })
+      .mockResolvedValueOnce({ ...updated, summaries_revision: 2 });
+    const { container, root } = await mount(updated.id);
+    try {
+      const textarea = await edit(container);
+      await act(async () => {
+        transport.listeners.get('memu-reviews-changed')?.({ category_id: updated.id, summaries_revision: 2 });
+      });
+      expect(container.textContent).toContain('Memories in this dossier (1)');
+      expect(textarea.value).toBe('Fictional draft');
+      expect(textarea.readOnly).toBe(false);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it.each(['settled', 'before-effects', 'direct-response'])('preserves a draft when external prose arrives %s', async order => {
     const original = originalValue();
     const linked = { ...original, entity_ids: [], entity_names: [], members: [] };
