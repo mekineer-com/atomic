@@ -345,6 +345,9 @@ async fn execute_get_current_page_context(
                         "title": title,
                         "snippet": node.summary,
                         "kind": node.kind,
+                        "memory_ref": node.memory_ref,
+                        "historical": node.historical,
+                        "successor_ids": node.successor_ids,
                     })
                 }
                 None => json!({
@@ -505,6 +508,10 @@ struct MemuNode {
     summary: String,
     memory_ref: Option<i64>,
     #[serde(default)]
+    historical: bool,
+    #[serde(default)]
+    successor_ids: Vec<String>,
+    #[serde(default)]
     dossier_usages: Vec<MemuDossierUsage>,
     #[serde(default)]
     memory_type: Option<String>,
@@ -580,7 +587,13 @@ fn render_memu_node(node: &MemuNode) -> String {
         lines.push(format!("summaries_revision: {revision}"));
     }
     if let Some(reference) = node.memory_ref {
-        lines.push(format!("Dossier citation: [M{reference}]"));
+        lines.push(format!("Memory: [M{reference}]"));
+    }
+    if node.historical {
+        lines.push("Older version (read-only).".into());
+        if !node.successor_ids.is_empty() {
+            lines.push(format!("Read the newer record with get_atom: {}", node.successor_ids.join(", ")));
+        }
     }
     for dossier in &node.dossier_usages {
         let usage = if dossier.cited { "Cited in" } else { "Filed in (not cited)" };
@@ -751,7 +764,7 @@ async fn execute_search_atoms(
     scope_tag_ids: &[String],
     external_settings: Option<std::collections::HashMap<String, String>>,
     memu_tool_config: Option<&MemuToolConfig>,
-) -> Result<Vec<SemanticSearchResult>, String> {
+) -> Result<Vec<(SemanticSearchResult, Option<i64>)>, String> {
     if let Some(config) = memu_tool_config {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -782,7 +795,10 @@ async fn execute_search_atoms(
             .map(|body| {
                 body.nodes
                     .into_iter()
-                    .map(memu_node_to_search_result)
+                    .map(|node| {
+                        let reference = node.memory_ref;
+                        (memu_node_to_search_result(node), reference)
+                    })
                     .collect()
             })
             .map_err(|e| format!("memU search returned invalid JSON: {e}"));
@@ -795,7 +811,7 @@ async fn execute_search_atoms(
             .with_scope(scope_tag_ids.to_vec())
             .with_since_days(since_days);
         return crate::search::search_atoms_with_settings(&sqlite.db, options, external_settings)
-            .await;
+            .await.map(|rows| rows.into_iter().map(|row| (row, None)).collect());
     }
 
     // Postgres path: use storage dispatch methods
@@ -840,7 +856,7 @@ async fn execute_search_atoms(
 
     Ok(crate::search::merge_search_results_rrf(
         semantic, keyword, limit,
-    ))
+    ).into_iter().map(|row| (row, None)).collect())
 }
 
 /// Default line limit for a single `get_atom` call. Chosen to keep context
@@ -880,13 +896,13 @@ async fn execute_get_atom(
     limit: usize,
     scope_tag_ids: &[String],
     memu_tool_config: Option<&MemuToolConfig>,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<(String, String, Option<i64>)>, String> {
     if let Some(config) = memu_tool_config.filter(|_| is_memu_id(atom_id) || atom_id.starts_with("memory-ref:")) {
         return Ok(fetch_memu_node(config, atom_id)
             .await?
             .map(|node| {
                 let content = slice_text(&render_memu_node(&node), offset, limit);
-                (node.id, content)
+                (node.id, content, node.memory_ref)
             }));
     }
     if !atom_matches_scope(storage, atom_id, scope_tag_ids).await? {
@@ -903,7 +919,7 @@ async fn execute_get_atom(
         return Ok(None);
     };
 
-    Ok(Some((atom_id.to_string(), slice_text(&content, offset, limit))))
+    Ok(Some((atom_id.to_string(), slice_text(&content, offset, limit), None)))
 }
 
 fn parse_optional_string_arg(args: &serde_json::Value, key: &str) -> Option<String> {
@@ -1070,6 +1086,9 @@ async fn execute_delete_memory(
     let node = fetch_memu_node(config, atom_id).await?
         .filter(|node| node.id == atom_id)
         .ok_or_else(|| "Memory not found".to_string())?;
+    if node.historical {
+        return Err("This is an older, read-only version of the memory.".to_string().into());
+    }
     if updated_at.is_empty() || node.updated_at.as_deref() != Some(updated_at) {
         return Err("Memory changed or its updated_at is missing. Read it with get_atom before deleting.".to_string().into());
     }
@@ -1149,7 +1168,7 @@ async fn execute_edit_atom(
     canvas_cache: Option<&crate::CanvasCache>,
     on_embedding_event: Arc<dyn Fn(EmbeddingEvent) + Send + Sync + 'static>,
     memu_tool_config: Option<&MemuToolConfig>,
-) -> Result<Option<AtomWithTags>, EditAtomError> {
+) -> Result<Option<(AtomWithTags, Option<i64>)>, EditAtomError> {
     let atom_id = tool_args["atom_id"].as_str().unwrap_or("");
     if let Some(config) = memu_tool_config {
         if !is_memu_id(atom_id) {
@@ -1165,6 +1184,9 @@ async fn execute_edit_atom(
         let Some(mut existing) = fetch_memu_node(config, atom_id).await? else {
             return Ok(None);
         };
+        if existing.historical {
+            return Err("This is an older, read-only version of the memory.".to_string().into());
+        }
         let edits: Vec<AtomEditOperation> = serde_json::from_value(
             tool_args
                 .get("edits")
@@ -1235,7 +1257,8 @@ async fn execute_edit_atom(
         }
         // The successful write is authoritative; its optional body is not needed.
         existing.summary = summary.trim().to_string();
-        return Ok(Some(memu_node_to_atom(existing)));
+        let reference = existing.memory_ref;
+        return Ok(Some((memu_node_to_atom(existing), reference)));
     }
 
     let Some(existing) = storage
@@ -1285,7 +1308,7 @@ async fn execute_edit_atom(
         on_embedding_event,
     );
 
-    Ok(Some(atom))
+    Ok(Some((atom, None)))
 }
 
 // ==================== System Prompt ====================
@@ -1309,7 +1332,7 @@ fn chat_identity(memu_tool_config: Option<&MemuToolConfig>) -> (String, &'static
 fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuToolConfig>) -> String {
     let (intro, guidelines) = chat_identity(memu_tool_config);
     let (curation, write_rule, brevity) = if let Some(config) = memu_tool_config {
-        (" Keep each memory atomic: one fact, belief, behavior pattern, relationship dynamic, or episode, with the details that help it make sense on its own. Leave unrelated facts in their own memories, even if they came from the same conversation.\n\nThink of a dossier as an academic paper about part of your life. The dossier tells the larger story in your own words; the individual memories are its evidence. In dossier prose, put the exact memory reference, like `[M42]`, beside the claim it supports. In a chat reply, use the tool's `[N]` markers instead. Filing a memory under a dossier makes it a member, whether or not you cite it in the prose.",
+        (" Keep each memory atomic: one fact, belief, behavior pattern, relationship dynamic, or episode, with the details that help it make sense on its own. Leave unrelated facts in their own memories, even if they came from the same conversation.\n\nThink of a dossier as an academic paper about part of your life. The dossier tells the larger story in your own words; the individual memories are its evidence. In dossier prose, put the exact memory reference, like `[M42]`, beside the claim it supports. Use the same memory reference in chat. For other sources, use the numbered marker the tool gives you. Filing a memory under a dossier makes it a member, whether or not you cite it in the prose.",
          format!("Use editing, filing, and deletion only for changes {} has asked you to make. When cleaning up duplicates, decide what to keep. Preserve distinct facts without combining unrelated things into one memory. File the keeper where it belongs and update any dossier citations before deleting a duplicate. The changes take effect immediately. Approvals shows what changed; deletion is permanent.", config.user_id),
          "concise")
     } else {
@@ -1318,6 +1341,7 @@ fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuTool
     let creation = if memu_tool_config.is_some() { "" } else {
         "- When you create a new atom, include [[atom_id]] in the final response so the user can open it\n"
     };
+    let marker = if memu_tool_config.is_some() { "[M#] or [N]" } else { "[N]" };
     format!(
         r#"{intro}{curation}
 
@@ -1328,7 +1352,7 @@ fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuTool
 - {write_rule}
 - Prefer targeted edit_atom operations. Use replace_all only for intentional full-content replacement
 {creation}- If the initial search doesn't find enough, try different search queries
-- When you find relevant information, cite the exact [N] marker shown in the tool result; never renumber it
+- When you find relevant information, cite the exact {marker} marker shown in the tool result; never renumber it
 - Be honest if you cannot find information - do not make things up
 - Keep responses {brevity}
 - If the user asks about something not in their knowledge base, say so
@@ -1556,6 +1580,10 @@ pub struct ChatToolRecords {
     prior_citations: Vec<ChatCitation>,
 }
 
+fn citation_marker(index: i32, memory_ref: Option<i64>) -> String {
+    memory_ref.map_or_else(|| format!("[{index}]"), |number| format!("[M{number}]"))
+}
+
 impl ChatToolRecords {
     pub fn from_saved_message(message: &ChatMessageWithContext) -> Self {
         Self {
@@ -1567,18 +1595,13 @@ impl ChatToolRecords {
     }
     pub fn for_reply(mut self, content: &str) -> Self {
         static REFERENCES: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"\[(\d+)\]").expect("citation regex"));
-        let referenced: HashSet<i32> = REFERENCES
-            .captures_iter(content)
-            .filter_map(|capture| capture[1].parse().ok())
-            .collect();
-        for mut citation in self.prior_citations.drain(..) {
-            if referenced.contains(&citation.citation_index)
-                && !self
-                    .citations
-                    .iter()
-                    .any(|new| new.citation_index == citation.citation_index)
-            {
+            LazyLock::new(|| regex::Regex::new(r"\[M?\d+\]").expect("citation regex"));
+        let mut referenced: HashSet<&str> = REFERENCES.find_iter(content).map(|m| m.as_str()).collect();
+        for current in &self.citations {
+            referenced.remove(citation_marker(current.citation_index, current.memory_ref).as_str());
+        }
+        for mut citation in self.prior_citations.drain(..).rev() {
+            if referenced.remove(citation_marker(citation.citation_index, citation.memory_ref).as_str()) {
                 citation.id = Uuid::new_v4().to_string();
                 citation.message_id.clear();
                 self.citations.push(citation);
@@ -2187,12 +2210,13 @@ impl ChatToolSession {
         Ok(())
     }
 
-    fn add_citation(&mut self, atom_id: String, chunk_index: Option<i32>, excerpt: String) -> i32 {
+    fn add_citation(&mut self, atom_id: String, chunk_index: Option<i32>, excerpt: String, memory_ref: Option<i64>) -> i32 {
         self.citation_index += 1;
         self.citations.push(ChatCitation {
             id: Uuid::new_v4().to_string(),
             message_id: self.durable_message_id.clone().unwrap_or_default(),
             citation_index: self.citation_index,
+            memory_ref,
             atom_id,
             chunk_index,
             excerpt,
@@ -2360,21 +2384,14 @@ impl ChatToolSession {
                 {
                     Ok(results) => {
                         let count = results.len() as i32;
-                        let first_index = self.citation_index + 1;
-                        for result in results.iter() {
-                            self.add_citation(
-                                result.atom.atom.id.clone(),
-                                Some(result.matching_chunk_index),
-                                result.matching_chunk_content.chars().take(200).collect(),
-                            );
-                        }
                         let result_text = results
                             .iter()
-                            .enumerate()
-                            .map(|(i, r)| {
+                            .map(|(r, reference)| {
+                                let index = self.add_citation(r.atom.atom.id.clone(), Some(r.matching_chunk_index),
+                                    r.matching_chunk_content.chars().take(200).collect(), *reference);
                                 format!(
-                                    "[{}] (atom_id: {}, similarity: {:.2})\n{}",
-                                    first_index + i as i32,
+                                    "{} (atom_id: {}, similarity: {:.2})\n{}",
+                                    citation_marker(index, *reference),
                                     r.atom.atom.id,
                                     r.similarity_score,
                                     r.matching_chunk_content
@@ -2409,14 +2426,15 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some((resolved_id, content))) => {
+                    Ok(Some((resolved_id, content, reference))) => {
                         let citation_index = self.add_citation(
                             resolved_id.clone(),
                             None,
                             content.chars().take(200).collect(),
+                            reference,
                         );
                         (
-                            format!("[{}] (atom_id: {})\n{}", citation_index, resolved_id, content),
+                            format!("{} (atom_id: {})\n{}", citation_marker(citation_index, reference), resolved_id, content),
                             1,
                             false,
                         )
@@ -2451,15 +2469,16 @@ impl ChatToolSession {
                                 .take(200)
                                 .collect();
                             if !excerpt.is_empty() && context["visible_atom"]["not_found"].as_bool() != Some(true) {
-                                let citation_index = self.add_citation(atom_id, None, excerpt);
+                                let reference = context["visible_atom"]["memory_ref"].as_i64();
+                                let citation_index = self.add_citation(atom_id, None, excerpt, reference);
                                 if let Some(atom) = context
                                     .get_mut("visible_atom")
                                     .and_then(|atom| atom.as_object_mut())
                                 {
-                                    atom.insert(
-                                        "citation_index".to_string(),
-                                        json!(citation_index),
-                                    );
+                                    if reference.is_none() {
+                                        atom.insert("citation_index".into(), json!(citation_index));
+                                    }
+                                    atom.insert("citation".into(), json!(citation_marker(citation_index, reference)));
                                 }
                             }
                         }
@@ -2494,6 +2513,7 @@ impl ChatToolSession {
                             atom.atom.id.clone(),
                             None,
                             atom.atom.snippet.chars().take(200).collect(),
+                            None,
                         );
                         (
                             serde_json::to_string_pretty(&json!({
@@ -2521,17 +2541,18 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some(atom)) => {
+                    Ok(Some((atom, reference))) => {
                         if self.memu_tool_config.is_none() {
                             (self.on_event)(ChatEvent::AtomUpdated {
                                 conversation_id: self.conversation_id.clone(),
                                 atom: atom.clone(),
                             });
                         }
-                        self.add_citation(
+                        let index = self.add_citation(
                             atom.atom.id.clone(),
                             None,
                             atom.atom.snippet.chars().take(200).collect(),
+                            reference,
                         );
                         (
                             serde_json::to_string_pretty(&json!({
@@ -2539,6 +2560,7 @@ impl ChatToolSession {
                                 "title": atom.atom.title,
                                 "snippet": atom.atom.snippet,
                                 "reference": format!("[[{}]]", atom.atom.id),
+                                "citation": citation_marker(index, reference),
                             }))
                             .unwrap_or_else(|_| atom.atom.id),
                             1,
@@ -3735,6 +3757,7 @@ mod tests {
                     id: Uuid::new_v4().to_string(),
                     message_id: old.id.clone(),
                     citation_index: 1,
+                    memory_ref: None,
                     atom_id: "memory:older".into(),
                     chunk_index: None,
                     excerpt: "Older evidence".into(),
@@ -5434,7 +5457,7 @@ mod tests {
             .unwrap();
         let cid = &conversation.conversation.id;
         let prior_message = core
-            .save_message(cid, "assistant", "Earlier [2] and [7]")
+            .save_message(cid, "assistant", "Earlier [M42] and [7]")
             .await
             .unwrap();
         let prior = ChatToolRecords {
@@ -5447,6 +5470,7 @@ mod tests {
                     id: Uuid::new_v4().to_string(),
                     message_id: prior_message.id.clone(),
                     citation_index: number,
+                    memory_ref: (number == 2).then_some(42),
                     atom_id: format!("memory:old-{number}"),
                     chunk_index: Some(0),
                     excerpt: "Older evidence".to_string(),
@@ -5484,8 +5508,8 @@ mod tests {
                     "running state must commit before the tool starts"
                 );
                 ResponseTemplate::new(200).set_body_json(json!({"nodes": [
-                    {"id": "memory:one", "kind": "memory", "summary": "A fictional voyage"},
-                    {"id": "memory:two", "kind": "memory", "summary": "A fictional observatory"},
+                    {"id": "category:one", "kind": "category", "summary": "A fictional voyage"},
+                    {"id": "memory:two", "kind": "memory", "memory_ref": 2, "summary": "A fictional observatory"},
                 ]}))
             })
             .expect(3)
@@ -5521,7 +5545,7 @@ mod tests {
             .await
             .unwrap();
         assert!(result.content.starts_with("[8]"));
-        assert!(result.content.contains("[9]"));
+        assert!(result.content.contains("[M2] (atom_id: memory:two"));
         assert!(
             session
                 .execute("native-unavailable", "create_atom", json!({}))
@@ -5569,7 +5593,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let reply_text = "Earlier [2], new [8], and no known source for [777].";
+        let reply_text = "Earlier [M42], new [8] and [M2], and no known source for [M777].";
         let records = retry.finish().for_reply(reply_text);
         assert_eq!(
             records
@@ -5654,6 +5678,8 @@ mod tests {
             .unwrap();
         assert_eq!(published.tool_calls.len(), 2);
         assert_eq!(published.citations.len(), 3);
+        assert!(published.citations.iter().any(|c| c.memory_ref == Some(42) && c.atom_id == "memory:old-2"));
+        assert!(published.citations.iter().any(|c| c.memory_ref == Some(2) && c.atom_id == "memory:two"));
         let next_user = reopened
             .save_message(cid, "user", "Find another detail")
             .await
@@ -5992,6 +6018,7 @@ mod tests {
                         id: Uuid::new_v4().to_string(),
                         message_id: String::new(),
                         citation_index: 1,
+                        memory_ref: None,
                         atom_id: format!("memory:{source}"),
                         chunk_index: None,
                         excerpt: source.to_string(),
@@ -6131,7 +6158,8 @@ mod tests {
         let database = core.database().unwrap();
         let con = database.conn.lock().unwrap();
         con.execute_batch(
-            "ALTER TABLE conversations DROP COLUMN atomic_citation_index;
+            "ALTER TABLE chat_citations DROP COLUMN memory_ref;
+             ALTER TABLE conversations DROP COLUMN atomic_citation_index;
              ALTER TABLE conversations DROP COLUMN atomic_chat_state; PRAGMA user_version=23;",
         )
         .unwrap();
@@ -6140,7 +6168,7 @@ mod tests {
         let version: i32 = con
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, 26);
         let columns: i32 = con.query_row("SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name='atomic_citation_index'", [], |row| row.get(0)).unwrap();
         assert_eq!(columns, 1);
     }
@@ -6439,6 +6467,8 @@ mod tests {
             summaries_revision: None,
             summary: "Summary".to_string(),
             memory_ref: Some(42),
+            historical: true,
+            successor_ids: vec!["memory:newer".into()],
             dossier_usages: vec![MemuDossierUsage {
                 id: "category:c2".to_string(),
                 name: "Sketches".to_string(),
@@ -6453,7 +6483,9 @@ mod tests {
             score: None,
         };
         let rendered = render_memu_node(&node);
-        assert!(rendered.contains("Dossier citation: [M42]"));
+        assert!(rendered.contains("Memory: [M42]"));
+        assert!(rendered.contains("Older version (read-only)"));
+        assert!(rendered.contains("get_atom: memory:newer"));
         assert!(rendered.contains("Cited in: Sketches (category:c2)"));
         assert!(rendered.contains("updated_at: 2026-01-01T00:00:01+00:00"));
         let atom = memu_node_to_atom(node);

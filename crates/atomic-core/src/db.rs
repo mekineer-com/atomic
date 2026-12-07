@@ -1135,6 +1135,17 @@ impl Database {
             conn.execute_batch("PRAGMA user_version = 25;")?;
         }
 
+        if version < 26 {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_citations') WHERE name = 'memory_ref')",
+                [], |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute_batch("ALTER TABLE chat_citations ADD COLUMN memory_ref INTEGER;")?;
+            }
+            conn.execute_batch("PRAGMA user_version = 26;")?;
+        }
+
         // --- Triggers (recreated every startup to stay current) ---
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS atom_tags_insert_count;

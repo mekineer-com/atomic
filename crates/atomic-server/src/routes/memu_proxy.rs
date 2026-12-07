@@ -287,6 +287,7 @@ pub fn atom_from_node(node: &Value) -> Value {
         "created_at": node["created_at"].as_str().unwrap_or(timestamp),
         "updated_at": timestamp,
         "approved_at": node["approved_at"].as_str(),
+        "historical": node["historical"].as_bool().unwrap_or(false),
         "memory_ref": node["memory_ref"].clone(),
         "description": node["description"].clone(),
         "approved_description": node["approved_description"].clone(),

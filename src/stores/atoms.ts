@@ -82,6 +82,7 @@ export interface Tag {
 }
 
 export interface AtomWithTags extends Atom {
+  historical?: boolean;
   tags: Tag[];
 }
 

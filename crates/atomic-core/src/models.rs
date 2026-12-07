@@ -1021,6 +1021,7 @@ pub struct ChatCitation {
     pub message_id: String,
     pub citation_index: i32,
     pub atom_id: String,
+    pub memory_ref: Option<i64>,
     pub chunk_index: Option<i32>,
     pub excerpt: String,
     pub relevance_score: Option<f32>,

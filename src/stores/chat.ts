@@ -102,6 +102,7 @@ export interface ChatCitation {
   message_id: string;
   citation_index: number;
   atom_id: string;
+  memory_ref: number | null;
   chunk_index: number | null;
   excerpt: string;
   relevance_score: number | null;

@@ -461,12 +461,17 @@ async fn memu_tags(req: HttpRequest) -> HttpResponse {
 }
 
 async fn memu_memory(path: web::Path<String>) -> HttpResponse {
-    assert_eq!(path.as_str(), "memory:m1");
+    let historical = match path.as_str() {
+        "memory:m1" => false,
+        "memory:older" => true,
+        _ => return HttpResponse::NotFound().json(json!({"detail": "memory not found"})),
+    };
     HttpResponse::Ok().json(json!({
-        "id": "memory:m1",
+        "id": path.as_str(),
         "kind": "memory",
         "label": "Memory one",
         "summary": "Memory summary",
+        "historical": historical,
         "memory_type": "episodic",
         "created_at": "2026-07-04T00:00:00Z",
         "updated_at": "2026-07-04T00:00:00Z",
@@ -942,6 +947,27 @@ async fn test_memu_read_routes_proxy() {
     let atom: Value = actix_test::call_and_read_body_json(&app, req).await;
     assert_eq!(atom["content"], "Memory summary");
     assert_eq!(atom["tags"][0]["id"], "category:c1");
+    assert_eq!(atom["historical"], false);
+
+    let req = actix_test::TestRequest::get()
+        .uri("/api/atoms/memory%3Aolder")
+        .insert_header(ctx.auth_header())
+        .insert_header(("X-OpenAlma-User", "TestOwner"))
+        .insert_header(("X-OpenAlma-Soul", "TestSoul"))
+        .to_request();
+    let atom: Value = actix_test::call_and_read_body_json(&app, req).await;
+    assert_eq!(atom["id"], "memory:older");
+    assert_eq!(atom["content"], "Memory summary");
+    assert_eq!(atom["historical"], true);
+
+    let req = actix_test::TestRequest::get()
+        .uri("/api/atoms/memory%3Adeleted")
+        .insert_header(ctx.auth_header())
+        .insert_header(("X-OpenAlma-User", "TestOwner"))
+        .insert_header(("X-OpenAlma-Soul", "TestSoul"))
+        .to_request();
+    let response = actix_test::call_service(&app, req).await;
+    assert_eq!(response.status(), 404);
 
     let req = actix_test::TestRequest::post()
         .uri("/api/search")

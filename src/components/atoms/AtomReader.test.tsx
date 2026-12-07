@@ -76,6 +76,34 @@ afterEach(() => {
   useUIStore.setState({ tabs: [], activeTabId: null, nextTabOrdinal: 1 });
 });
 
+describe('AtomReader historical memories', () => {
+  it('opens a retained citation read-only and shows missing after hard deletion', async () => {
+    const atom = { ...memory('Retained fictional prose', '2026-01-01T00:00:00Z'), historical: true };
+    transport.invoke.mockResolvedValueOnce(atom).mockRejectedValueOnce(new Error('memory not found'));
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<AtomReader atomId={atom.id} viewKey="citation" initialEditing />); });
+      expect(container.textContent).toContain('Older version');
+      const summary = container.querySelector('textarea');
+      expect(summary?.value).toBe(atom.content);
+      expect(summary?.readOnly).toBe(true);
+      expect([...container.querySelectorAll('button')].some(button =>
+        /approve|save|delete|detach/i.test(`${button.textContent} ${button.getAttribute('aria-label') ?? ''}`),
+      )).toBe(false);
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+      });
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => { transport.listeners.get('memu-memory-deleted')?.({ id: atom.id }); });
+      expect(container.textContent).toContain('Atom not found');
+      expect(container.querySelector('textarea')).toBeNull();
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+});
+
 describe('AtomReader stale snapshots', () => {
   it('offers Retry for an initial outage instead of calling the memory missing', async () => {
     transport.invoke.mockRejectedValueOnce(new Error('Fictional service outage'))

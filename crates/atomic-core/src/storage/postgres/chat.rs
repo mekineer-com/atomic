@@ -207,8 +207,8 @@ async fn write_citations(
 ) -> StorageResult<()> {
     for citation in citations {
         let result = sqlx::query(
-                "INSERT INTO chat_citations (id, message_id, atom_id, chunk_index, excerpt, relevance_score, db_id, citation_index)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                "INSERT INTO chat_citations (id, message_id, atom_id, chunk_index, excerpt, relevance_score, db_id, citation_index, memory_ref)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                  ON CONFLICT(id) DO UPDATE SET message_id=EXCLUDED.message_id
                  WHERE chat_citations.db_id=EXCLUDED.db_id
                      AND (SELECT conversation_id FROM chat_messages WHERE id=chat_citations.message_id AND db_id=EXCLUDED.db_id)
@@ -225,6 +225,7 @@ async fn write_citations(
             .bind(citation.relevance_score)
             .bind(db_id)
             .bind(citation.citation_index)
+            .bind(citation.memory_ref)
             .execute(&mut *conn)
             .await
             .map_err(|e| AtomicCoreError::DatabaseOperation(e.to_string()))?;
@@ -906,9 +907,10 @@ impl ChatStore for PostgresStorage {
                 Option<i32>,
                 String,
                 Option<f32>,
+                Option<i64>,
             ),
         >(
-            "SELECT id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score
+            "SELECT id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score, memory_ref
              FROM chat_citations
              WHERE message_id = ANY($1) AND db_id = $2 ORDER BY citation_index",
         )
@@ -919,14 +921,14 @@ impl ChatStore for PostgresStorage {
         .map_err(|e| AtomicCoreError::DatabaseOperation(e.to_string()))?;
 
         let mut citations_map: HashMap<String, Vec<ChatCitation>> = HashMap::new();
-        for (id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score) in
-            cit_rows
+        for (id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score, memory_ref) in cit_rows
         {
             let cit = ChatCitation {
                 id,
                 message_id: message_id.clone(),
                 citation_index,
                 atom_id,
+                memory_ref,
                 chunk_index,
                 excerpt,
                 relevance_score,

@@ -51,6 +51,7 @@ const readerScrollPositions = new Map<string, number>();
 
 function memuEditableFieldsChanged(before: AtomWithTags, after: AtomWithTags): boolean {
   if (before.content !== after.content) return true;
+  if (before.id.startsWith('memory:')) return Boolean(before.historical) !== Boolean(after.historical);
   if (!before.id.startsWith('category:')) return false;
   return before.title !== after.title
     || (before.description ?? '') !== (after.description ?? '')
@@ -523,6 +524,7 @@ function AtomReaderContent({
   const [isDeleting, setIsDeleting] = useState(false);
   const [showTagSelector, setShowTagSelector] = useState(false);
   const isMemuMemory = atom.id.startsWith('memory:');
+  const historical = isMemuMemory && atom.historical === true;
   const isMemuCategory = atom.id.startsWith('category:');
   const isMemuEntity = atom.id.startsWith('entity:');
   const isMemuAtom = isMemuMemory || isMemuCategory || isMemuEntity;
@@ -549,7 +551,7 @@ function AtomReaderContent({
     : isMemuCategory
       && atom.approved_summary === atom.content
       && atom.approved_description === (atom.description ?? '');
-  const memuPrimaryDisabled = retired || memuStatus !== 'idle' || (memuSummaryApproved && !memuEdited);
+  const memuPrimaryDisabled = retired || historical || memuStatus !== 'idle' || (memuSummaryApproved && !memuEdited);
   const memuPrimaryLabel = memuStatus === 'saving'
     ? 'Saving...'
     : (memuSummaryApproved ? 'Save' : (memuEdited ? 'Save + approve' : 'Approve'));
@@ -624,7 +626,7 @@ function AtomReaderContent({
   }, [retryTagging, atom, isMemuAtom, onAtomUpdated]);
 
   const saveMemuSummary = useCallback(async () => {
-    if ((!isMemuMemory && !isMemuCategory) || retired || memuStatus !== 'idle') return;
+    if (memuPrimaryDisabled || (!isMemuMemory && !isMemuCategory)) return;
     const changes = {
       ...(memuSummaryEdited ? { summary: memuSummary } : {}),
       ...(memuCategoryEdited && memuTitle !== atom.title ? { title: memuTitle } : {}),
@@ -653,10 +655,10 @@ function AtomReaderContent({
       onSavingChange(false);
       setMemuStatus('idle');
     }
-  }, [atom, isMemuCategory, isMemuMemory, memuCategoryEdited, memuDescription, memuKind, memuStatus, memuSummary, memuSummaryEdited, memuTitle, onAtomUpdated, onDirtyChange, onSavingChange, retired, runMemuMutation]);
+  }, [atom, isMemuCategory, isMemuMemory, memuCategoryEdited, memuDescription, memuKind, memuPrimaryDisabled, memuSummary, memuSummaryEdited, memuTitle, onAtomUpdated, onDirtyChange, onSavingChange, runMemuMutation]);
 
   const approveMemuSummary = useCallback(async () => {
-    if (!isMemuMemory && !isMemuCategory) return;
+    if (memuPrimaryDisabled || (!isMemuMemory && !isMemuCategory)) return;
     if (isMemuCategory && atom.summaries_revision == null) {
       setMemuError('Category changed or its revision is unavailable. Reload and try again.');
       return;
@@ -677,7 +679,7 @@ function AtomReaderContent({
       onSavingChange(false);
       setMemuStatus('idle');
     }
-  }, [atom, isMemuCategory, isMemuMemory, onAtomUpdated, onDirtyChange, onSavingChange, runMemuMutation]);
+  }, [atom, isMemuCategory, isMemuMemory, memuPrimaryDisabled, onAtomUpdated, onDirtyChange, onSavingChange, runMemuMutation]);
 
   useEffect(() => {
     if (!active || retired) return;
@@ -783,8 +785,8 @@ function AtomReaderContent({
   }, [active, approveMemuSummary, flushDraft, isEditing, isMemuAtom, memuEdited, memuPrimaryDisabled, memuSummaryApproved, onDismiss, retired, saveMemuSummary, saveNow, setReaderEditing, showDeleteModal]);
 
   useEffect(() => {
-    if (retired) setShowDeleteModal(false);
-  }, [retired]);
+    if (retired || historical) setShowDeleteModal(false);
+  }, [retired, historical]);
 
   const [revealed, setRevealed] = useState(false);
   useEffect(() => {
@@ -793,7 +795,7 @@ function AtomReaderContent({
   }, []);
 
   const handleDelete = async () => {
-    if (retired) return;
+    if (retired || historical) return;
     setIsDeleting(true);
     onSavingChange(true);
     setMemuError(null);
@@ -924,6 +926,7 @@ function AtomReaderContent({
               <div className="space-y-4">
                 {isMemuMemory || isMemuCategory ? (
                   <>
+                    {historical && <p className="text-sm font-medium text-amber-500">Older version (read-only)</p>}
                     {isMemuCategory && (
                       <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
                         <span className="rounded-full border border-[var(--color-border)] px-2 py-0.5 capitalize">{atom.category_kind ?? 'topic'}</span>
@@ -955,8 +958,8 @@ function AtomReaderContent({
                           </>
                         )}
                         <textarea
-                          value={memuSummary}
-                          readOnly={retired || memuStatus !== 'idle'}
+                          value={historical ? atom.content : memuSummary}
+                          readOnly={retired || historical || memuStatus !== 'idle'}
                           onChange={(e) => setMemuSummary(e.target.value)}
                           className="min-h-[24rem] w-full resize-y rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-4 text-sm leading-6 text-[var(--color-text-primary)] focus:border-[var(--color-accent)] focus:outline-none"
                         />
@@ -989,7 +992,7 @@ function AtomReaderContent({
                         onOpen={(id) => onRelatedAtomClick(id)}
                       />
                     )}
-                    <div className="flex flex-wrap gap-2">
+                    {!historical && <div className="flex flex-wrap gap-2">
                       <button
                         onClick={() => void (memuEdited ? saveMemuSummary() : approveMemuSummary())}
                         disabled={memuPrimaryDisabled}
@@ -1034,7 +1037,7 @@ function AtomReaderContent({
                           Delete
                         </button>
                       )}
-                    </div>
+                    </div>}
                   </>
                 ) : (
                   <div className="prose prose-invert max-w-none prose-headings:text-[var(--color-text-primary)] prose-p:text-[var(--color-text-primary)] prose-a:text-[var(--color-text-primary)] prose-a:underline prose-a:decoration-[var(--color-border-hover)] prose-strong:text-[var(--color-text-primary)] prose-code:text-[var(--color-accent-light)] prose-code:bg-[var(--color-bg-card)] prose-code:px-1 prose-code:py-0.5 prose-code:rounded prose-pre:bg-[var(--color-bg-card)] prose-pre:border prose-pre:border-[var(--color-border)] prose-blockquote:border-l-[var(--color-accent)] prose-blockquote:text-[var(--color-text-secondary)] prose-li:text-[var(--color-text-primary)]">
@@ -1063,7 +1066,7 @@ function AtomReaderContent({
           </div>
 
           <div className="w-full @4xl:w-80 @4xl:shrink-0 mt-6 @4xl:mt-0 border border-[var(--color-border)] rounded-lg p-4 self-start">
-            <div className="mb-4">
+            {!historical && <div className="mb-4">
               {/* Source URL + delete share a row — delete sits to the right
                   of the input. */}
               <div className="flex items-center gap-1.5">
@@ -1097,7 +1100,7 @@ function AtomReaderContent({
                   Open source
                 </button>
               )}
-            </div>
+            </div>}
 
             <div className="mb-4">
               <div className="flex flex-wrap gap-1.5 mb-2">
@@ -1144,7 +1147,7 @@ function AtomReaderContent({
               </div>
             )}
 
-            {isMemuMemory && (
+            {isMemuMemory && !historical && (
               <MemoryEntityControls
                 memoryId={atom.id}
                 readOnly={retired || memuStatus !== 'idle'}
@@ -1180,7 +1183,7 @@ function AtomReaderContent({
 
       {/* Delete Confirmation Modal */}
       <Modal
-        isOpen={showDeleteModal}
+        isOpen={showDeleteModal && !historical}
         onClose={() => {
           setShowDeleteModal(false);
           setMemuError(null);

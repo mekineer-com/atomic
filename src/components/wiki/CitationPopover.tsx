@@ -4,10 +4,12 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowRight } from 'lucide-react';
 import { useKeyboard } from '../../hooks/useKeyboard';
+import { citationLabel } from './CitationLink';
 
 // Generic citation interface that works with both WikiCitation and ChatCitation
 export interface CitationForPopover {
   citation_index: number;
+  memory_ref?: number | null;
   atom_id: string;
   excerpt: string;
 }
@@ -111,8 +113,8 @@ export function CitationPopover({ citation, anchorRect, onClose, onViewAtom }: C
     >
       {/* Citation number badge */}
       <div className="px-4 py-2 border-b border-[var(--color-border)] flex items-center gap-2">
-        <span className="inline-flex items-center justify-center w-6 h-6 rounded bg-[var(--color-accent)]/20 text-[var(--color-accent-light)] text-xs font-medium">
-          {citation.citation_index}
+        <span className="inline-flex items-center justify-center min-w-6 px-1 h-6 rounded bg-[var(--color-accent)]/20 text-[var(--color-accent-light)] text-xs font-medium">
+          {citationLabel(citation.citation_index, citation.memory_ref)}
         </span>
         <span className="text-xs text-[var(--color-text-secondary)]">Source excerpt</span>
       </div>

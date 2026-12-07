@@ -3,7 +3,8 @@ import { CheckCircle2, Loader2, Wrench, XCircle } from 'lucide-react';
 import { ChatMessageWithContext, ChatCitation, ChatToolCall } from '../../stores/chat';
 import { useAtomsStore, type AtomSummary, type AtomWithTags } from '../../stores/atoms';
 import { getTransport } from '../../lib/transport';
-import { CitationLink, CitationPopover } from '../wiki';
+import { CitationLink, citationLabel } from '../wiki/CitationLink';
+import { CitationPopover } from '../wiki/CitationPopover';
 import { MarkdownImage } from '../ui/MarkdownImage';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -72,11 +73,21 @@ export function ChatMessage({ message, isStreaming = false, onViewAtom, searchQu
     };
   }, [atomTitleMap, isAssistant, referencedAtomIds]);
 
-  // Create a map of citation index to citation object
-  const citationMap = useMemo(
-    () => new Map((message.citations || []).map((c) => [c.citation_index, c])),
-    [message.citations]
-  );
+  const { citationMap, sources } = useMemo(() => {
+    const citationMap = new Map<string, ChatCitation>();
+    const seenMemories = new Set<string>();
+    const sources = (message.citations || []).filter((citation) => {
+      const label = citationLabel(citation.citation_index, citation.memory_ref);
+      if (citation.memory_ref != null) {
+        const key = `${label}:${citation.atom_id}`;
+        if (seenMemories.has(key)) return false;
+        seenMemories.add(key);
+      }
+      citationMap.set(`[${label}]`, citation);
+      return true;
+    });
+    return { citationMap, sources };
+  }, [message.citations]);
 
   const handleCitationClick = (citation: ChatCitation, element: HTMLElement) => {
     const rect = element.getBoundingClientRect();
@@ -96,25 +107,22 @@ export function ChatMessage({ message, isStreaming = false, onViewAtom, searchQu
     handleClosePopover();
   };
 
-  // Process text to replace [N] citations and [[atom-id]] references with
+  // Process text to replace [N] and [M#] citations and [[atom-id]] references with
   // interactive components. Strings stay as strings so search highlighting can
   // still operate on ordinary text.
   const processTextWithCitations = useCallback((text: string): (string | JSX.Element)[] => {
-    const parts = text.split(/(\[\d+\]|\[\[[0-9a-fA-F-]{36}\]\])/g);
+    const parts = text.split(/(\[M?\d+\]|\[\[[0-9a-fA-F-]{36}\]\])/g);
     return parts.map((part, i) => {
-      const citationMatch = part.match(/^\[(\d+)\]$/);
-      if (citationMatch) {
-        const index = parseInt(citationMatch[1], 10);
-        const citation = citationMap.get(index);
-        if (citation) {
-          return (
-            <CitationLink
-              key={`citation-${i}-${index}`}
-              index={index}
-              onClick={(e) => handleCitationClick(citation, e.currentTarget)}
-            />
-          );
-        }
+      const citation = citationMap.get(part);
+      if (citation) {
+        return (
+          <CitationLink
+            key={`citation-${i}-${citation.id}`}
+            index={citation.citation_index}
+            memoryRef={citation.memory_ref}
+            onClick={(e) => handleCitationClick(citation, e.currentTarget)}
+          />
+        );
       }
 
       const atomMatch = part.match(/^\[\[([0-9a-fA-F-]{36})\]\]$/);
@@ -294,18 +302,18 @@ export function ChatMessage({ message, isStreaming = false, onViewAtom, searchQu
           )}
 
           {/* Citations (for assistant messages) */}
-          {isAssistant && message.citations && message.citations.length > 0 && (
+          {isAssistant && sources.length > 0 && (
             <div className="mt-3 pt-3 border-t border-[var(--color-border)]">
               <p className="text-xs text-[var(--color-text-secondary)] mb-2">Sources:</p>
               <div className="flex flex-wrap gap-1">
-                {message.citations.map((citation) => (
+                {sources.map((citation) => (
                   <button
                     key={citation.id}
                     onClick={(e) => handleCitationClick(citation, e.currentTarget)}
                     className="px-2 py-0.5 text-xs rounded bg-[var(--color-bg-hover)] hover:bg-[var(--color-border-hover)] text-[var(--color-accent-light)] transition-colors cursor-pointer"
                     title={citation.excerpt}
                   >
-                    [{citation.citation_index}]
+                    [{citationLabel(citation.citation_index, citation.memory_ref)}]
                   </button>
                 ))}
               </div>

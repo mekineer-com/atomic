@@ -143,7 +143,7 @@ pub fn get_message_citations(
     message_id: &str,
 ) -> Result<Vec<ChatCitation>, AtomicCoreError> {
     let mut stmt = conn.prepare(
-        "SELECT id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score
+        "SELECT id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score, memory_ref
          FROM chat_citations
          WHERE message_id = ?1
          ORDER BY citation_index",
@@ -159,6 +159,7 @@ pub fn get_message_citations(
                 chunk_index: row.get(4)?,
                 excerpt: row.get(5)?,
                 relevance_score: row.get(6)?,
+                memory_ref: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -275,7 +276,7 @@ fn batch_fetch_citations(
         .collect::<Vec<_>>()
         .join(",");
     let query = format!(
-        "SELECT id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score
+        "SELECT id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score, memory_ref
          FROM chat_citations
          WHERE message_id IN ({})
          ORDER BY citation_index",
@@ -293,6 +294,7 @@ fn batch_fetch_citations(
             chunk_index: row.get(4)?,
             excerpt: row.get(5)?,
             relevance_score: row.get(6)?,
+            memory_ref: row.get(7)?,
         })
     })?;
     for row in rows {
@@ -1506,8 +1508,8 @@ fn save_citations(
 ) -> Result<(), AtomicCoreError> {
     for citation in citations {
         let changed = conn.execute(
-            "INSERT INTO chat_citations (id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO chat_citations (id, message_id, citation_index, atom_id, chunk_index, excerpt, relevance_score, memory_ref)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET message_id=excluded.message_id
              WHERE (SELECT conversation_id FROM chat_messages WHERE id=chat_citations.message_id)
                  = (SELECT conversation_id FROM chat_messages WHERE id=excluded.message_id)
@@ -1522,6 +1524,7 @@ fn save_citations(
                 citation.chunk_index,
                 &citation.excerpt,
                 citation.relevance_score,
+                citation.memory_ref,
             ],
         )?;
         if changed != 1 {
