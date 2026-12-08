@@ -86,6 +86,33 @@ export interface AtomWithTags extends Atom {
   tags: Tag[];
 }
 
+export interface DossierChangeDetail extends DossierFields {
+  id: string;
+  label: string;
+  summary: string;
+  previous_summary?: string | null;
+  created_at: string;
+  updated_at: string;
+  members: DossierMember[];
+  citations: MemoryCitation[];
+}
+
+export interface DossierChangeEvent {
+  category_id: string;
+  summaries_revision: number;
+  pending: boolean;
+  category?: DossierChangeDetail;
+  memory_id?: string;
+}
+
+export function dossierAtom({category, summaries_revision}: DossierChangeEvent): AtomWithTags | undefined {
+  return category && {
+    ...category, title: category.label, content: category.summary, snippet: category.summary,
+    summaries_revision, source: 'category', source_url: null, published_at: null,
+    kind: 'captured', embedding_status: 'complete', tagging_status: 'skipped', tags: [],
+  };
+}
+
 export interface AtomSummary extends DossierFields {
   id: string;
   title: string;

@@ -42,6 +42,8 @@ export function normalizeServerEvent(data: Record<string, unknown>): NormalizedE
         category_id: data.category_id,
         summaries_revision: data.summaries_revision,
         pending: data.pending,
+        category: data.category,
+        ...(typeof data.memory_id === 'string' ? { memory_id: data.memory_id } : {}),
       } };
     case 'MemuSoulSummaryChanged':
       return { event: 'memu-soul-summary-changed', payload: data.summary };

@@ -1,6 +1,7 @@
 use crate::routes::memu_proxy::{self, client, memu_json, memu_url, session};
 use crate::state::{AppState, ServerEvent};
 use actix_web::{web, HttpRequest, HttpResponse};
+use atomic_core::agent::MemuCommittedChange;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -145,38 +146,26 @@ pub(super) fn updated_atom_response(
     body: Value,
     scope: &memu_proxy::MemuScope,
 ) -> HttpResponse {
-    let revision = body.get("summaries_revision").cloned();
-    if body["id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with("category:"))
-    {
-        if let Some(summaries_revision) = revision.as_ref().and_then(Value::as_i64) {
-            let pending = body["summary"] != body["approved_summary"]
-                || body["description"] != body["approved_description"];
-            let _ = state.event_tx.send(ServerEvent::MemuReviewsChanged {
-                category_id: body["id"].as_str().unwrap_or_default().to_string(),
-                summaries_revision,
-                pending,
-                user_id: scope.user_id.clone(),
-                soul_id: scope.soul_id.clone(),
-            });
-        }
+    updated_atom_response_with_membership(state, body, scope, None)
+}
+
+fn updated_atom_response_with_membership(
+    state: &AppState,
+    body: Value,
+    scope: &memu_proxy::MemuScope,
+    memory_id: Option<String>,
+) -> HttpResponse {
+    let atom = memu_proxy::atom_from_node(&body);
+    broadcast_commit(state, scope, MemuCommittedChange::Updated {
+        node: body, previous_summary: None, memory_id,
+    });
+    HttpResponse::Ok().json(atom)
+}
+
+fn broadcast_commit(state: &AppState, scope: &memu_proxy::MemuScope, change: MemuCommittedChange) {
+    if let Some(event) = ServerEvent::from_memu_commit(change, scope.user_id.clone(), scope.soul_id.clone()) {
+        let _ = state.event_tx.send(event);
     }
-    let mut atom_value = memu_proxy::atom_from_node(&body);
-    if memu_proxy::is_memu_id(body["id"].as_str().unwrap_or_default()) {
-        if let Ok(atom) = serde_json::from_value::<atomic_core::AtomWithTags>(atom_value.clone()) {
-            let _ = state.event_tx.send(ServerEvent::AtomUpdated {
-                atom,
-                user_id: Some(scope.user_id.clone()),
-                soul_id: Some(scope.soul_id.clone()),
-                database_id: None,
-            });
-        }
-    }
-    if let (Some(revision), Some(response)) = (revision, atom_value.as_object_mut()) {
-        response.insert("summaries_revision".into(), revision);
-    }
-    HttpResponse::Ok().json(atom_value)
 }
 
 fn broadcast_soul_summary(
@@ -298,7 +287,7 @@ async fn set_category_memory(
     )
     .await
     {
-        Ok(body) => updated_atom_response(&state, body, &config),
+        Ok(body) => updated_atom_response_with_membership(&state, body, &config, Some(memory_id)),
         Err(response) => response,
     }
 }
@@ -522,14 +511,8 @@ pub async fn delete_memory(
     .await
     {
         Ok(body) => {
-            let id = format!(
-                "memory:{}",
-                memory_id.strip_prefix("memory:").unwrap_or(&memory_id)
-            );
-            let _ = state.event_tx.send(ServerEvent::MemuMemoryDeleted {
-                id,
-                user_id: config.user_id.clone(),
-                soul_id: config.soul_id.clone(),
+            broadcast_commit(&state, &config, MemuCommittedChange::Deleted {
+                id: memory_id,
                 by_agent: false,
             });
             HttpResponse::Ok().json(body)

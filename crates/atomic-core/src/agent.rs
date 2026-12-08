@@ -92,21 +92,8 @@ pub enum ChatEvent {
         conversation_id: String,
         atom: AtomWithTags,
     },
-    MemuMemoryDeleted {
-        id: String,
-        user_id: String,
-        soul_id: String,
-    },
-    MemuMemoryEdited {
-        node: serde_json::Value,
-        previous_summary: String,
-        user_id: String,
-        soul_id: String,
-    },
-    MemuReviewsChanged {
-        category_id: String,
-        summaries_revision: i64,
-        pending: bool,
+    MemuCommitted {
+        change: MemuCommittedChange,
         user_id: String,
         soul_id: String,
     },
@@ -1135,9 +1122,19 @@ async fn send_memory_mutation(
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub enum MemuCommittedChange {
+    Updated {
+        node: serde_json::Value,
+        previous_summary: Option<String>,
+        memory_id: Option<String>,
+    },
+    Deleted { id: String, by_agent: bool },
+}
+
 async fn execute_file_memory(
-    args: &serde_json::Value, config: &MemuToolConfig,
-) -> Result<ChatEvent, EditAtomError> {
+    args: &serde_json::Value, config: &MemuToolConfig, on_event: &ChatEventCallback,
+) -> Result<(), EditAtomError> {
     let category = args["category_id"].as_str().filter(|id| id.starts_with("category:"))
         .ok_or_else(|| "A category: ID is required".to_string())?;
     let memory = args["atom_id"].as_str().filter(|id| id.starts_with("memory:"))
@@ -1156,15 +1153,17 @@ async fn execute_file_memory(
         .json(&json!({"summaries_revision":revision, "displayed_summary":dossier.summary,
             "displayed_title":dossier.label, "displayed_description":dossier.description}));
     let response = send_memory_mutation(request, "file_memory").await?;
-    let body: serde_json::Value = response.json().await
-        .map_err(|e| EditAtomError::OutcomeUnknown(e.to_string()))?;
-    Ok(ChatEvent::MemuReviewsChanged {
-        category_id: category.to_string(),
-        summaries_revision: body["summaries_revision"].as_i64()
-            .ok_or_else(|| EditAtomError::OutcomeUnknown("Missing filing revision".into()))?,
-        pending: body["summary"] != body["approved_summary"] || body["description"] != body["approved_description"],
-        user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
-    })
+    match response.json::<serde_json::Value>().await {
+        Ok(node) if node["id"] == category => on_event(ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::Updated {
+                node, previous_summary: None, memory_id: Some(memory.to_string()),
+            },
+            user_id: config.user_id.clone(),
+            soul_id: config.soul_id.clone(),
+        }),
+        _ => tracing::warn!("Memory filed but live update unavailable"),
+    }
+    Ok(())
 }
 
 async fn execute_edit_atom(
@@ -1263,17 +1262,20 @@ async fn execute_edit_atom(
             });
         }
         // A missed notification must not turn a committed edit into a retry.
-        if endpoint == "memory" {
-            match response.json::<serde_json::Value>().await {
-                Ok(node) if node["id"] == atom_id && node["summary"] == summary.trim() => {
-                    on_event(ChatEvent::MemuMemoryEdited {
-                        node, previous_summary: existing.summary.clone(),
-                        user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
-                    });
-                }
-                Ok(_) => tracing::debug!("Memory changed again before the edit response"),
-                Err(e) => tracing::warn!("Memory saved but live update unavailable: {e}"),
+        match response.json::<serde_json::Value>().await {
+            Ok(node) if node["id"] == atom_id && node["summary"] == summary.trim() => {
+                on_event(ChatEvent::MemuCommitted {
+                    change: MemuCommittedChange::Updated {
+                        node,
+                        previous_summary: (endpoint == "memory").then(|| existing.summary.clone()),
+                        memory_id: None,
+                    },
+                    user_id: config.user_id.clone(),
+                    soul_id: config.soul_id.clone(),
+                });
             }
+            Ok(_) => tracing::debug!("Record changed again before the edit response"),
+            Err(e) => tracing::warn!("Edit saved but live update unavailable: {e}"),
         }
         existing.summary = summary.trim().to_string();
         let reference = existing.memory_ref;
@@ -2600,9 +2602,8 @@ impl ChatToolSession {
                 }
             }
             "file_memory" => {
-                match execute_file_memory(&tool_args, self.memu_tool_config.as_ref().expect("integrated tool")).await {
-                    Ok(event) => {
-                        (self.on_event)(event);
+                match execute_file_memory(&tool_args, self.memu_tool_config.as_ref().expect("integrated tool"), &self.on_event).await {
+                    Ok(()) => {
                         (format!("Filed {} under {}", tool_args["atom_id"], tool_args["category_id"]), 1, false)
                     }
                     Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
@@ -2619,8 +2620,8 @@ impl ChatToolSession {
                 match execute_delete_memory(atom_id, updated_at, config).await {
                     Ok(()) => {
                         if let Some(config) = config {
-                            (self.on_event)(ChatEvent::MemuMemoryDeleted {
-                                id: atom_id.to_string(),
+                            (self.on_event)(ChatEvent::MemuCommitted {
+                                change: MemuCommittedChange::Deleted { id: atom_id.to_string(), by_agent: true },
                                 user_id: config.user_id.clone(),
                                 soul_id: config.soul_id.clone(),
                             });
@@ -3851,7 +3852,10 @@ mod tests {
         let edits = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&edits);
         let observe_edit = move |event| {
-            if let ChatEvent::MemuMemoryEdited { node, previous_summary, user_id, soul_id } = event {
+            if let ChatEvent::MemuCommitted {
+                change: MemuCommittedChange::Updated { node, previous_summary: Some(previous_summary), .. },
+                user_id, soul_id,
+            } = event {
                 observed.lock().unwrap().push((node["summary"].clone(), previous_summary, user_id, soul_id));
             }
         };
@@ -3973,15 +3977,22 @@ mod tests {
             .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
             .and(body_json(json!({"displayed_title":"Field notes","displayed_description":"Observations",
                 "displayed_summary":"Notes","summaries_revision":3})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"summaries_revision":4,
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"category:c1","summaries_revision":4,
                 "summary":"Notes","approved_summary":"Notes","description":"Observations","approved_description":"Observations"})))
             .expect(1).mount(&server).await;
         let mut args = json!({"category_id":"category:c1","atom_id":"memory:m1","summaries_revision":2});
-        assert!(matches!(execute_file_memory(&args, &config).await, Err(EditAtomError::Failed(e)) if e.contains("changed")));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let on_event: ChatEventCallback = Arc::new(move |event| tx.send(event).unwrap());
+        assert!(matches!(execute_file_memory(&args, &config, &on_event).await, Err(EditAtomError::Failed(e)) if e.contains("changed")));
+        assert!(rx.try_recv().is_err());
         args["summaries_revision"] = json!(3);
-        assert!(matches!(execute_file_memory(&args, &config).await, Ok(ChatEvent::MemuReviewsChanged {
-            category_id, summaries_revision:4, pending:false, user_id, soul_id
-        }) if category_id == "category:c1" && user_id == "TestOwner" && soul_id == "TestSoul"));
+        execute_file_memory(&args, &config, &on_event).await.unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::Updated { node, memory_id: Some(memory_id), previous_summary: None },
+            user_id, soul_id,
+        } if node["id"] == "category:c1" && node["summaries_revision"] == 4
+            && memory_id == "memory:m1" && user_id == "TestOwner" && soul_id == "TestSoul"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FocusEvent } from 'react';
 import { getTransport } from '../../lib/transport';
-import { useCanvasStore } from '../../stores/canvas';
-import type { AtomWithTags, DossierUsage, MemoryCitation } from '../../stores/atoms';
+import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsage, MemoryCitation } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
 import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
 
@@ -11,6 +10,7 @@ type MemoryReview = {
   summary: string;
   previous_summary?: string;
   memory_type: string;
+  category_ids?: string[];
   category_names?: string[];
   dossier_usages?: DossierUsage[];
   similar_to?: string[];
@@ -61,6 +61,34 @@ type SummaryMutationResponse = CategoryReview & {
   summaries_revision: number;
 };
 
+function sameEditableCategory(a: CategoryReview, b: CategoryReview) {
+  return a.summary === b.summary && (a.label ?? '') === (b.label ?? '')
+    && (a.description ?? '') === (b.description ?? '');
+}
+
+function patchDossierUsage(item: MemoryReview, category: DossierChangeDetail): MemoryReview {
+  const member = category.members.find(member => member.id === item.id);
+  const citation = category.citations.find(citation => `memory:${citation.memory_id}` === item.id);
+  const usages = item.dossier_usages ?? [];
+  if (!member && !citation && !usages.some(usage => usage.id === category.id)) return item;
+  const dossier_usages = usages.filter(usage => usage.id !== category.id);
+  if (member || citation) dossier_usages.push({
+    id: category.id, name: category.label ?? category.id,
+    cited: Boolean(citation), ref: citation?.ref ?? member?.memory_ref,
+  });
+  dossier_usages.sort((a, b) => a.name.localeCompare(b.name));
+  const rawId = category.id.slice('category:'.length);
+  const filings = (item.category_ids ?? []).flatMap((id, index) => id === rawId
+    ? [] : [{ id, name: item.category_names![index] }]);
+  if (member) filings.push({ id: rawId, name: category.label ?? category.id });
+  filings.sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    ...item, dossier_usages,
+    category_ids: filings.map(({ id }) => id),
+    category_names: filings.map(({ name }) => name),
+  };
+}
+
 type PendingReviews = {
   items: MemoryReview[];
   categories: CategoryReview[];
@@ -99,7 +127,7 @@ function ComparisonField({ label, value, scrollPosition, sizeClass, disabled, on
     value={value} onChange={(event) => onChange?.(event.target.value)} />;
 }
 
-export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
+export function PendingReviewPanel({ onStale, active = true }: { onStale?: () => void; active?: boolean } = {}) {
   const [reviews, setReviews] = useState<PendingReviews>({ items: [], categories: [], soul_summaries: [], summaries_revision: 0 });
   const [clusterColors, setClusterColors] = useState<Record<string, number>>({});
   const [error, setError] = useState<string | null>(null);
@@ -108,11 +136,20 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
   const [summariesStale, setSummariesStale] = useState(false);
   const [summaryBusy, setSummaryBusy] = useState(false);
   const [hasDirtyReviews, setHasDirtyReviews] = useState(false);
+  const [needsFullRead, setNeedsFullRead] = useState(true);
+  const [needsDeletionRead, setNeedsDeletionRead] = useState(false);
+  const [readingDeletions, setReadingDeletions] = useState(false);
   const busyReviews = useRef(new Map<string, boolean>());
   const dirtyReviews = useRef(new Set<string>());
   const summariesRevision = useRef(0);
+  const categorySnapshotRevision = useRef(-1);
+  const categoryRevisions = useRef(new Map<string, number>());
+  const displayedCategories = useRef(reviews.categories);
+  displayedCategories.current = reviews.categories;
   const reviewEvents = useRef(0);
   const stale = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const summaryScrollPositions = useRef(new Map<string, SummaryScrollPosition>());
   const onStaleRef = useRef(onStale);
   onStaleRef.current = onStale;
@@ -140,21 +177,46 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
     return position;
   }, []);
 
-  const loadReviews = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadReviews = useCallback(async (deletionsOnly = false) => {
+    if (deletionsOnly) setReadingDeletions(true);
+    else {
+      setLoading(true);
+      setError(null);
+    }
     try {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const eventVersion = reviewEvents.current;
         const fetched = await getTransport().invoke<PendingReviews>('list_pending_memu_reviews');
         if (stale.current) return;
         if (eventVersion !== reviewEvents.current || fetched.summaries_revision < summariesRevision.current) {
+          if (!activeRef.current) {
+            if (deletionsOnly) setNeedsDeletionRead(true);
+            else setNeedsFullRead(true);
+            return;
+          }
           if (attempt === 0) continue;
           setError('Reviews changed while loading. Refresh to try again.');
-          setLoadFailed(true);
+          if (!deletionsOnly) setLoadFailed(true);
+          return;
+        }
+        if (deletionsOnly) {
+          // The list read supplies receipts and surviving excerpts, not new draft baselines.
+          setNeedsDeletionRead(false);
+          const byId = new Map(fetched.categories.map(category => [category.id, category]));
+          setReviews(current => ({
+            ...current,
+            recent_removals: fetched.recent_removals,
+            categories: current.categories.map(category => {
+              const latest = byId.get(category.id);
+              return latest && latest.summary === category.summary
+                ? { ...category, citations: latest.citations } : category;
+            }),
+          }));
           return;
         }
         summariesRevision.current = fetched.summaries_revision;
+        categorySnapshotRevision.current = fetched.summaries_revision;
+        categoryRevisions.current.clear();
         setReviews(fetched);
         setClusterColors(assignClusterColors(fetched.items));
         break;
@@ -163,40 +225,60 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
       setSummariesStale(false);
     } catch (err) {
       setError(String(err));
-      setLoadFailed(true);
+      if (!deletionsOnly) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (deletionsOnly) setReadingDeletions(false);
+      else setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadReviews();
-  }, [loadReviews]);
+    if (!active || stale.current || loading || readingDeletions) return;
+    if (needsFullRead && dirtyReviews.current.size === 0 && busyReviews.current.size === 0) {
+      setNeedsFullRead(false);
+      setNeedsDeletionRead(false);
+      void loadReviews();
+    } else if (needsDeletionRead) {
+      setNeedsDeletionRead(false);
+      void loadReviews(true);
+    }
+  }, [active, hasDirtyReviews, loading, loadReviews, needsDeletionRead, needsFullRead, readingDeletions, summaryBusy]);
 
-  summariesRevision.current = reviews.summaries_revision;
-  useEffect(() => getTransport().subscribe<{
-    category_id: string;
-    summaries_revision: number;
-    pending: boolean;
-  }>('memu-reviews-changed', (change) => {
+  useEffect(() => getTransport().subscribe<DossierChangeEvent>('memu-reviews-changed', (change) => {
     if (stale.current) return;
+    const { category, category_id, memory_id, pending, summaries_revision } = change;
+    const lastRevision = categoryRevisions.current.get(category_id) ?? categorySnapshotRevision.current;
+    if (summaries_revision <= lastRevision) return;
     reviewEvents.current += 1;
-    if (change.summaries_revision <= summariesRevision.current) return;
-    const reviewKey = `category:${change.category_id}`;
-    if (dirtyReviews.current.has(reviewKey) && !busyReviews.current.has(reviewKey)) {
+    const reviewKey = `category:${category_id}`;
+    const dirty = dirtyReviews.current.has(reviewKey);
+    const displayed = displayedCategories.current.find(row => row.id === category_id);
+    if (category && dirty && !busyReviews.current.has(reviewKey)
+      && displayed && !sameEditableCategory(displayed, category)) {
       markStale();
       return;
     }
-    summariesRevision.current = change.summaries_revision;
-    setReviews((current) => {
-      return {
+    if (category) categoryRevisions.current.set(category_id, summaries_revision);
+    summariesRevision.current = Math.max(summariesRevision.current, summaries_revision);
+    if (!category) {
+      setNeedsFullRead(true);
+      setReviews(current => ({
         ...current,
-        summaries_revision: change.summaries_revision,
-        categories: change.pending
-          ? current.categories
-          : current.categories.filter((category) => category.id !== change.category_id),
-      };
-    });
+        summaries_revision: Math.max(current.summaries_revision, summaries_revision),
+        categories: pending || dirty || memory_id ? current.categories : current.categories.filter(row => row.id !== category_id),
+      }));
+      return;
+    }
+    setReviews(current => ({
+      ...current,
+      summaries_revision: Math.max(current.summaries_revision, summaries_revision),
+      items: current.items.map(item => patchDossierUsage(item, category)),
+      categories: !pending
+        ? current.categories.filter(row => row.id !== category_id)
+        : current.categories.some(row => row.id === category_id)
+          ? current.categories.map(row => row.id === category_id ? category : row)
+          : [...current.categories, category],
+    }));
   }), [markStale]);
 
   useEffect(() => getTransport().subscribe<SummaryMutationResponse>('memu-soul-summary-changed', (change) => {
@@ -207,7 +289,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
         markStale();
         return;
       }
-      void loadReviews();
+      setNeedsFullRead(true);
       return;
     }
     if (change.summaries_revision <= summariesRevision.current || !change.kind) return;
@@ -224,29 +306,34 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
         ? current.soul_summaries.filter((row) => row.kind !== change.kind)
         : current.soul_summaries.map((row) => row.kind === change.kind ? { ...row, ...change } : row),
     }));
-  }), [loadReviews, markStale]);
+  }), [markStale]);
 
   useEffect(() => getTransport().subscribe<AtomWithTags & { previous_summary?: string }>('atom-updated', (atom) => {
     if (stale.current || !atom.id.startsWith('memory:')) return;
     reviewEvents.current += 1;
     const id = atom.id;
-    const reviewKey = id;
-    if (dirtyReviews.current.has(reviewKey) && !busyReviews.current.has(reviewKey)) {
+    const busy = busyReviews.current.has(id);
+    if (dirtyReviews.current.has(id) && !busy) {
       markStale();
       return;
     }
-    if (busyReviews.current.has(reviewKey)) return;
     setReviews((current) => {
-      if (atom.approved_at) return { ...current, items: current.items.filter((item) => item.id !== id) };
+      const categories = current.categories.map(category => category.citations?.some(citation => `memory:${citation.memory_id}` === id)
+        ? { ...category, citations: category.citations.map(citation => `memory:${citation.memory_id}` === id
+          ? { ...citation, summary: atom.content } : citation) }
+        : category);
+      if (busy && atom.previous_summary === undefined) return { ...current, categories };
+      if (atom.approved_at) return { ...current, categories, items: current.items.filter((item) => item.id !== id) };
       const edited = atom.previous_summary === undefined ? null : {
         id, summary: atom.content, previous_summary: atom.previous_summary,
         memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
+        category_ids: atom.tags.map(tag => tag.id.slice('category:'.length)),
         category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
       };
       if (edited && !current.items.some(item => item.id === id)) {
-        return { ...current, items: [...current.items, edited] };
+        return { ...current, categories, items: [...current.items, edited] };
       }
-      return { ...current, items: current.items.map(item => item.id === id
+      return { ...current, categories, items: current.items.map(item => item.id === id
         ? { ...item, summary: atom.content, ...edited } : item) };
     });
   }), [markStale]);
@@ -259,12 +346,16 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
       markStale();
       return;
     }
-    setReviews((current) => ({ ...current, items: current.items.filter((item) => item.id !== id) }));
-    useCanvasStore.getState().invalidateCanvasData();
-    if (by_agent && !loading && dirtyReviews.current.size === 0 && busyReviews.current.size === 0) void loadReviews();
-  }), [loading, loadReviews, markStale]);
+    setReviews((current) => ({
+      ...current,
+      items: current.items.filter(item => item.id !== id),
+      categories: current.categories.map(category => category.citations?.some(citation => `memory:${citation.memory_id}` === id)
+        ? { ...category, citations: category.citations.filter(citation => `memory:${citation.memory_id}` !== id) }
+        : category),
+    }));
+    if (by_agent) setNeedsDeletionRead(true);
+  }), [markStale]);
 
-  const removeCategory = (id: string) => setReviews((r) => ({ ...r, categories: r.categories.filter((cat) => cat.id !== id) }));
   const acceptRevision = (revision: number) => {
     if (Number.isFinite(revision)) summariesRevision.current = Math.max(summariesRevision.current, revision);
   };
@@ -272,10 +363,10 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
   // Remove the acted-on row in place (no refetch: reordering would scatter its cluster
   // mates). Survivors keep their badge/color even when the last cluster mate goes —
   // consistent visuals beat live-updating cluster membership mid-review.
-  const removeMemory = (id: string) => {
-    useCanvasStore.getState().invalidateCanvasData();
+  const removeMemory = (actedOn: MemoryReview) => {
     if (stale.current) return;
-    setReviews((r) => ({ ...r, items: r.items.filter((item) => item.id !== id) }));
+    setReviews((r) => ({ ...r, items: r.items.filter(item => item.id !== actedOn.id
+      || item.summary !== actedOn.summary || item.previous_summary !== actedOn.previous_summary) }));
   };
   const reportError = (err: unknown) => setError(String(err));
 
@@ -286,7 +377,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
             <h2 className="text-lg font-semibold text-[var(--color-text-primary)]">memU review</h2>
             <p className="text-sm text-[var(--color-text-secondary)]">Approve agent edits and pending memories.</p>
           </div>
-          {!summariesStale && <button type="button" disabled={loading || hasDirtyReviews} title={hasDirtyReviews ? 'Save or discard edits before refreshing' : undefined} onClick={() => void loadReviews()} className="rounded border border-[var(--color-border)] px-3 py-1.5 text-sm disabled:opacity-50">Refresh</button>}
+          {!summariesStale && <button type="button" disabled={loading || readingDeletions || hasDirtyReviews || summaryBusy} title={hasDirtyReviews ? 'Save or discard edits before refreshing' : undefined} onClick={() => void loadReviews()} className="rounded border border-[var(--color-border)] px-3 py-1.5 text-sm disabled:opacity-50">Refresh</button>}
         </div>
 
         {loading && <p className="text-sm text-[var(--color-text-secondary)]">Loading...</p>}
@@ -325,7 +416,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
                 onStale={markStale}
                 onDirtyChange={changeSummaryDirty}
                 onBusyChange={changeSummaryBusy}
-                onDone={() => removeMemory(item.id)}
+                onDone={() => removeMemory(item)}
                 onError={reportError}
               />
             ))}
@@ -347,9 +438,11 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
                 onDone={(result) => {
                   if (stale.current) return;
                   acceptRevision(result.summaries_revision);
-                  useCanvasStore.getState().invalidateCanvasData();
-                  removeCategory(category.id);
-                  setReviews((r) => ({ ...r, summaries_revision: Math.max(r.summaries_revision, result.summaries_revision) }));
+                  setReviews(r => ({
+                    ...r,
+                    categories: r.categories.filter(row => row.id !== category.id || !sameEditableCategory(row, category)),
+                    summaries_revision: Math.max(r.summaries_revision, result.summaries_revision),
+                  }));
                 }}
                 onError={reportError}
               />
@@ -421,7 +514,7 @@ function MemoryRow({
     onBusyChange(true, reviewKey, deleting);
     try {
       await fn();
-      await onDone();
+      onDone();
     } catch (err) {
       if (String(err).includes('summary_snapshot_stale')) onStale();
       else onError(err);
@@ -507,9 +600,13 @@ function GeneratedSummaryRow({
     || (kind === 'category' && description !== (review.description ?? ''));
   useEffect(() => {
     setSummary(review.summary);
+  }, [review.summary]);
+  useEffect(() => {
     setTitle(review.label ?? '');
+  }, [review.label]);
+  useEffect(() => {
     setDescription(review.description ?? '');
-  }, [review]);
+  }, [review.description]);
   useEffect(() => {
     const reviewKey = `${kind}:${kind === 'category' ? review.id : (review as SoulSummaryReview).kind}`;
     onDirtyChange(reviewKey, edited);

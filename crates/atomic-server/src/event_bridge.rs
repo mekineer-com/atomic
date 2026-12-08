@@ -42,11 +42,13 @@ pub fn chat_event_callback(
     owner: Option<(String, String)>,
 ) -> impl Fn(atomic_core::ChatEvent) + Send + Sync + 'static {
     move |event: atomic_core::ChatEvent| {
-        let _ = tx.send(ServerEvent::from_chat(
+        if let Some(event) = ServerEvent::from_chat(
             event,
             database_id.clone(),
             owner.clone(),
-        ));
+        ) {
+            let _ = tx.send(event);
+        }
     }
 }
 

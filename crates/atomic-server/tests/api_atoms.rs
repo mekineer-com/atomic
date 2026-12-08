@@ -490,6 +490,8 @@ async fn memu_update_memory(path: web::Path<String>, body: web::Json<Value>) -> 
         "label": "Memory one",
         "summary": "Updated memory",
         "memory_type": "episodic",
+        "approved_at": "2026-07-05T00:00:00Z",
+        "memory_ref": 42,
         "created_at": "2026-07-04T00:00:00Z",
         "updated_at": "2026-07-05T00:00:00Z",
         "category_ids": ["c1"],
@@ -508,6 +510,9 @@ async fn memu_update_category(path: web::Path<String>, body: web::Json<Value>) -
         "category_kind": "topic",
         "label": "Core",
         "summary": "Category summary",
+        "approved_summary": "Category summary",
+        "summaries_revision": 5,
+        "members": [],
         "created_at": "2026-07-04T00:00:00Z",
         "updated_at": "2026-07-05T00:00:00Z",
         "category_ids": [],
@@ -1194,9 +1199,13 @@ async fn test_memu_review_save_broadcasts_atom_updated() {
         .unwrap()
         .unwrap()
     {
-        atomic_server::state::ServerEvent::AtomUpdated { atom, .. } => {
-            assert_eq!(atom.atom.id, "memory:m1");
-            assert_eq!(atom.atom.content, "Updated memory");
+        atomic_server::state::ServerEvent::MemuMemoryEdited { atom, user_id, soul_id } => {
+            assert_eq!(atom["id"], "memory:m1");
+            assert_eq!(atom["content"], "Updated memory");
+            assert_eq!(atom["approved_at"], "2026-07-05T00:00:00Z");
+            assert_eq!(atom["memory_ref"], 42);
+            assert!(atom.get("previous_summary").is_none());
+            assert_eq!((user_id.as_str(), soul_id.as_str()), ("TestOwner", "TestSoul"));
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -1209,6 +1218,7 @@ async fn test_memu_category_kind_only_update_is_forwarded() {
     let (memu_url, memu_handle) = start_memu_memory_stub();
     let ctx = TestCtx::new_with_memu(Some(memu_url)).await;
     let app = actix_test::init_service(test_app(&ctx)).await;
+    let mut events = ctx.state.event_tx.subscribe();
 
     let req = actix_test::TestRequest::patch()
         .uri("/api/memu/reviews/category/c1")
@@ -1227,6 +1237,17 @@ async fn test_memu_category_kind_only_update_is_forwarded() {
     assert_eq!(response.status(), 200);
     let body: Value = actix_test::read_body_json(response).await;
     assert_eq!(body["category_kind"], "topic");
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.owner(), Some(("TestOwner", "TestSoul")));
+    let event = serde_json::to_value(event).unwrap();
+    assert_eq!(event["type"], "MemuReviewsChanged");
+    assert_eq!(event["category_id"], "category:c1");
+    assert_eq!(event["summaries_revision"], 5);
+    assert_eq!(event["pending"], false);
+    assert_eq!(event["category"]["category_kind"], "topic");
+    assert_eq!(event["category"]["members"], json!([]));
+    assert!(event.get("memory_id").is_none());
+    assert!(events.try_recv().is_err());
 
     memu_handle.stop(true).await;
 }

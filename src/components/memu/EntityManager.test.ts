@@ -6,10 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const transport = vi.hoisted(() => ({
   invoke: vi.fn(),
-  listeners: new Set<(atom: { id: string }) => void>(),
-  subscribe: vi.fn((_event: string, callback: (atom: { id: string }) => void) => {
-    transport.listeners.add(callback);
-    return () => { transport.listeners.delete(callback); };
+  listeners: new Map<string, Set<(atom: { id: string }) => void>>(),
+  subscribe: vi.fn((event: string, callback: (atom: { id: string }) => void) => {
+    const listeners = transport.listeners.get(event) ?? new Set();
+    listeners.add(callback);
+    transport.listeners.set(event, listeners);
+    return () => { listeners.delete(callback); };
   }),
 }));
 vi.mock('../../lib/transport', () => ({ getTransport: () => transport }));
@@ -47,9 +49,9 @@ async function click(text: string) {
   });
 }
 
-function emitMemory() {
+function emitMemory(event = 'atom-updated') {
   // The serialized WebSocket Atom has no entity_ids/entity_names.
-  transport.listeners.forEach(callback => callback({ id: 'memory:m1' }));
+  transport.listeners.get(event)?.forEach(callback => callback({ id: 'memory:m1' }));
 }
 
 describe('entitySaveCommand', () => {
@@ -64,6 +66,21 @@ describe('entitySaveCommand', () => {
 });
 
 describe('entity reader ownership and link refresh', () => {
+  it('refreshes deleted links on return, only once and without closing an edit', async () => {
+    transport.invoke.mockResolvedValueOnce(entity('A', true)).mockResolvedValue(entity('A'));
+    const render = (active: boolean) => act(async () => root.render(createElement(EntityReader, { entityId: 'A', active })));
+    await render(true);
+    await click('Edit');
+    await render(false);
+    await act(async () => { emitMemory('memu-memory-deleted'); emitMemory(); });
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    await render(true);
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain('Fresh fictional link');
+    expect(container.querySelector('article input')).not.toBeNull();
+    await act(async () => { emitMemory('memu-memory-deleted'); });
+    expect(transport.invoke).toHaveBeenCalledTimes(3);
+  });
   it('retries an initial entity-list outage', async () => {
     transport.invoke.mockRejectedValueOnce(new Error('Fictional service outage'))
       .mockResolvedValueOnce({ entities: [entity('A')] }).mockResolvedValueOnce(entity('A'));

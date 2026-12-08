@@ -5,7 +5,7 @@ import {
   TRANSPORT_CHANGED_EVENT,
   TRANSPORT_CONNECTION_EVENT,
 } from '../lib/transport';
-import { useAtomsStore } from '../stores/atoms';
+import { dossierAtom, useAtomsStore, type DossierChangeEvent } from '../stores/atoms';
 import { useTagsStore } from '../stores/tags';
 import { useUIStore } from '../stores/ui';
 import { useEmbeddingProgressStore } from '../stores/embedding-progress';
@@ -118,9 +118,58 @@ export function useEmbeddingEvents() {
 
       unsubs.push(transport.subscribe<AtomWithTags>('atom-updated', (payload) => {
         if (!atomMatchesSelectedSource(payload)) return;
-        useAtomsStore.getState().addAtom(payload);
+        const store = useAtomsStore.getState();
+        // Editing a memU record doesn't create a row in an unloaded page or filtered list.
+        if (!currentIdentity() || !payload.id.startsWith('memory:') || store.atoms.some(row => row.id === payload.id)) {
+          store.addAtom(payload);
+        }
         useCanvasStore.getState().invalidateCanvasData();
         scheduleStatusReconcile();
+      }));
+
+      unsubs.push(transport.subscribe<DossierChangeEvent>('memu-reviews-changed', change => {
+        if (useUIStore.getState().knowledgeSource !== 'memories') return;
+        const store = useAtomsStore.getState();
+        const atom = dossierAtom(change);
+        if (change.memory_id && store.currentTagFilter?.replace(/^category:/, '') === change.category_id.replace(/^category:/, '')) {
+          void store.fetchAtomsByTag(store.currentTagFilter);
+        } else if (atom && store.atoms.some(row => row.id === atom.id
+          && (row.summaries_revision ?? 0) <= change.summaries_revision)) {
+          store.addAtom(atom);
+        }
+        useCanvasStore.getState().invalidateCanvasData();
+        void useTagsStore.getState().fetchTags();
+      }));
+
+      unsubs.push(transport.subscribe<{ id: string }>('memu-memory-deleted', ({ id }) => {
+        if (useUIStore.getState().knowledgeSource !== 'memories') return;
+        const store = useAtomsStore;
+        const prior = store.getState();
+        store.setState(state => {
+          const atoms = state.atoms.filter(atom => atom.id !== id);
+          const removed = atoms.length !== state.atoms.length;
+          const totalCount = removed ? Math.max(0, state.totalCount - 1) : state.totalCount;
+          const last = atoms[atoms.length - 1];
+          return {
+            atoms, totalCount, currentOffset: atoms.length, hasMore: atoms.length < totalCount,
+            semanticSearchResults: state.semanticSearchResults?.filter(atom => atom.id !== id) ?? null,
+            ...(state.nextCursorId === id && { nextCursorId: last?.id ?? null, nextCursor: last?.updated_at ?? null }),
+          };
+        });
+        if (prior.hasMore && !prior.atoms.some(atom => atom.id === id)) {
+          // An unloaded row may or may not belong to the selected tag. Ask for the
+          // count without discarding pages or guessing from the deletion notice.
+          const snapshot = store.getState().atoms;
+          void transport.invoke<{ total_count: number }>('list_atoms', { limit: 1, tagId: prior.currentTagFilter })
+            .then(({ total_count }) => {
+              if (store.getState().atoms === snapshot && store.getState().currentTagFilter === prior.currentTagFilter
+                && useUIStore.getState().knowledgeSource === 'memories') {
+                store.setState({ totalCount: total_count, hasMore: snapshot.length < total_count });
+              }
+            }).catch(console.error);
+        }
+        useCanvasStore.getState().invalidateCanvasData();
+        void useTagsStore.getState().fetchTags();
       }));
 
       unsubs.push(transport.subscribe<{ atom_id: string }>('ingestion-complete', (payload) => {

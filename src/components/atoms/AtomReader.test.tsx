@@ -908,3 +908,123 @@ describe.each(['memory', 'category'])('AtomReader %s link draft protection', kin
     }
   });
 });
+
+describe('AtomReader related record changes', () => {
+  const original = memory('Original prose', '2026-01-01T00:00:00Z');
+  const dossier = {
+    ...original, id: 'category:c1', content: 'Original prose [M2]',
+    citations: [{ ref: '[M2]', memory_id: 'm2', summary: 'Old excerpt' }],
+  };
+  const emit = (event: string, payload: unknown) => transport.listeners.get(event)?.(payload);
+
+  it('coalesces hidden citation and deletion invalidations into one detail read on activation', async () => {
+    transport.invoke.mockResolvedValueOnce(dossier).mockResolvedValueOnce({ ...dossier, citations: [] });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const render = (active: boolean) => root.render(<AtomReader atomId={dossier.id} viewKey="dossier" active={active} />);
+    try {
+      await act(async () => render(true));
+      expect(container.querySelector('[title="Old excerpt"]')).not.toBeNull();
+      await act(async () => render(false));
+      await act(async () => {
+        emit('atom-updated', { id: 'memory:m2' });
+        emit('memu-memory-deleted', { id: 'memory:root' });
+      });
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => render(true));
+      expect(transport.invoke).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('[title="Old excerpt"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('refreshes a dossier for edits to cited memories, not unrelated memories', async () => {
+    transport.invoke.mockResolvedValueOnce(dossier)
+      .mockResolvedValueOnce({ ...dossier, citations: [{ ...dossier.citations[0], summary: 'New excerpt' }] });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<AtomReader atomId={dossier.id} viewKey="dossier" />));
+      await act(async () => emit('atom-updated', { id: 'memory:unrelated' }));
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => emit('atom-updated', { id: 'memory:m2' }));
+      expect(transport.invoke).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('[title="New excerpt"]')).not.toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('targets membership refreshes and rechecks first and last citation badges', async () => {
+    const cited = { ...original, dossier_usages: [{ id: 'category:c1', name: 'Fictional dossier', cited: true, ref: 'M1' }] };
+    transport.invoke.mockResolvedValueOnce(original).mockResolvedValueOnce(cited).mockResolvedValueOnce(original)
+      .mockResolvedValueOnce({ ...original, dossier_usages: [{ ...cited.dossier_usages[0], cited: false, ref: null }] });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const isDeleteDisabled = () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Delete')?.disabled;
+    try {
+      await act(async () => root.render(<AtomReader atomId={original.id} viewKey="memory" />));
+      await act(async () => emit('memu-reviews-changed', { category_id: dossier.id, memory_id: 'memory:m2' }));
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => emit('memu-reviews-changed', { category_id: dossier.id }));
+      expect(isDeleteDisabled()).toBe(true);
+      await act(async () => emit('memu-reviews-changed', { category_id: dossier.id }));
+      expect(isDeleteDisabled()).toBe(false);
+      await act(async () => emit('memu-reviews-changed', { category_id: dossier.id, memory_id: original.id }));
+      expect(container.textContent).toContain('Fictional dossier');
+      expect(transport.invoke).toHaveBeenCalledTimes(4);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('applies the complete dossier event over an in-flight detail read', async () => {
+    let finishRead!: (value: AtomWithTags) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<AtomReader atomId={dossier.id} viewKey="dossier" initialEditing />));
+      await act(async () => emit('memu-reviews-changed', {
+        category_id: dossier.id, summaries_revision: 2,
+        category: { id: dossier.id, label: 'Fictional dossier', summary: 'New prose', created_at: dossier.created_at, updated_at: dossier.updated_at, members: [], citations: [] },
+      }));
+      await act(async () => finishRead(dossier));
+      expect([...container.querySelectorAll('textarea')].map(input => input.value)).toContain('New prose');
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it.each(['single reader', 'prior draft', 'already navigated'])('deletes locally without closing another view (%s)', async scenario => {
+    const entry = { type: 'atom' as const, atomId: original.id, tagId: null, highlightText: null, editing: false };
+    const priorDraft = { ...entry, atomId: dossier.id, editing: true };
+    const tabs = ['tab-1', 'other-draft'].map((id, index) => ({ id, ordinal: index + 1, stack: [entry], stackIndex: 0 }));
+    if (scenario === 'prior draft') tabs[0] = { ...tabs[0], stack: [priorDraft, entry], stackIndex: 1 };
+    useUIStore.setState({ tabs, activeTabId: 'tab-1' });
+    useAtomsStore.setState({ atoms: [original] });
+    let finishDelete!: () => void;
+    transport.invoke.mockResolvedValueOnce(original)
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishDelete = resolve; }));
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<ReaderHarness />));
+      await act(async () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Delete')!.click());
+      await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[data-modal] button')].find(button => button.textContent === 'Delete')!.click());
+      if (scenario === 'already navigated') await act(async () => {
+        useUIStore.setState({ tabs: [{ ...tabs[0], stack: [entry, priorDraft], stackIndex: 1 }, tabs[1]] });
+      });
+      await act(async () => finishDelete());
+      const remaining = useUIStore.getState().tabs;
+      expect(remaining.map(tab => tab.id)).toEqual(scenario === 'single reader' ? ['other-draft'] : ['tab-1', 'other-draft']);
+      if (scenario !== 'single reader') expect(remaining[0].stack[remaining[0].stackIndex]).toBe(priorDraft);
+      expect(useAtomsStore.getState().atoms).toEqual([original]);
+      expect(transport.invoke.mock.calls.map(([command]) => command)).toEqual(['get_atom_by_id', 'delete_memory']);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+});

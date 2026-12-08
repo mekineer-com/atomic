@@ -637,7 +637,7 @@ export function MainView({ soulSelector }: { soulSelector?: ReactNode }) {
         {reviewTabs.map((tab) => {
           const entry = tab.stack[tab.stackIndex];
           const open = tab.id === activeTabId && entry?.type === 'tool' && entry.tool === 'approvals';
-          return <div key={tab.id} className={`absolute inset-0 ${open ? '' : 'hidden'}`}><PendingReviewPanel onStale={() => retireTab(tab.id)} /></div>;
+          return <div key={tab.id} className={`absolute inset-0 ${open ? '' : 'hidden'}`}><PendingReviewPanel active={open} onStale={() => retireTab(tab.id)} /></div>;
         })}
         {memuReaderTabs.map(({ tab, entry, current }) => {
           const open = tab.id === activeTabId && current;
@@ -645,7 +645,7 @@ export function MainView({ soulSelector }: { soulSelector?: ReactNode }) {
           return (
             <div key={viewKey} className={`absolute inset-0 ${open ? '' : 'hidden'}`}>
               {entry.atomId.startsWith('entity:') ? (
-                <EntityReader entityId={entry.atomId.slice('entity:'.length)} />
+                <EntityReader active={open && !tab.retired} entityId={entry.atomId.slice('entity:'.length)} />
               ) : (
                 <AtomReader
                   atomId={entry.atomId}
@@ -662,7 +662,7 @@ export function MainView({ soulSelector }: { soulSelector?: ReactNode }) {
           );
         })}
         {entityPanelMounted && (
-          <div className={`absolute inset-0 ${entityPanelOpen ? '' : 'hidden'}`}><EntityManager /></div>
+          <div className={`absolute inset-0 ${entityPanelOpen ? '' : 'hidden'}`}><EntityManager active={entityPanelOpen} /></div>
         )}
         {!reviewPanelOpen && !entityPanelOpen && (localGraph.isOpen && localGraph.centerAtomId ? (
           <LocalGraphView />

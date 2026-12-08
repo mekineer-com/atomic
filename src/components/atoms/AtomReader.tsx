@@ -6,7 +6,7 @@ import { Input } from '../ui/Input';
 import { TagChip } from '../tags/TagChip';
 import { TagSelector } from '../tags/TagSelector';
 import { MiniGraphPreview } from '../canvas/MiniGraphPreview';
-import { useAtomsStore, type AtomWithTags, type SemanticSearchResult, type SimilarAtomResult } from '../../stores/atoms';
+import { dossierAtom, useAtomsStore, type AtomWithTags, type DossierChangeEvent, type SemanticSearchResult, type SimilarAtomResult } from '../../stores/atoms';
 import { useTagsStore } from '../../stores/tags';
 import { useUIStore } from '../../stores/ui';
 import { useCanvasStore } from '../../stores/canvas';
@@ -111,7 +111,6 @@ function DossierMembershipControls({
           summariesRevision: atom.summaries_revision,
         },
       );
-      useCanvasStore.getState().invalidateCanvasData();
       onUpdated(updated);
       setQuery('');
       setResults([]);
@@ -204,7 +203,9 @@ export function AtomReader({
   retired = false,
 }: AtomReaderProps) {
   const identity = currentIdentity();
-  const memuReader = atomId.startsWith('memory:') || atomId.startsWith('category:');
+  const memoryReader = atomId.startsWith('memory:');
+  const categoryReader = atomId.startsWith('category:');
+  const memuReader = memoryReader || categoryReader;
   const cacheKey = identity && !memuReader ? `${identity.userId}\0${identity.soulId}\0${atomId}` : null;
   const deleteAtom = useAtomsStore(s => s.deleteAtom);
   const fetchTags = useTagsStore(s => s.fetchTags);
@@ -226,13 +227,15 @@ export function AtomReader({
   const savingRef = useRef(false);
   const retiredRef = useRef(retired);
   const currentRef = useRef(current);
+  const activeRef = useRef(active);
   const loadGeneration = useRef(0);
   const refreshRequest = useRef(0);
   const refreshPending = useRef(false);
   const [currentAvailable, setCurrentAvailable] = useState(true);
   atomRef.current = atom;
-  retiredRef.current = retired;
+  retiredRef.current ||= retired;
   currentRef.current = current;
+  activeRef.current = active;
 
   const fetchCurrentAtom = useCallback(
     () => getTransport().invoke<AtomWithTags | null>('get_atom_by_id', { id: atomId }),
@@ -240,29 +243,35 @@ export function AtomReader({
   );
 
   const retire = useCallback((available: boolean) => {
+    if (memuReader && !currentRef.current) return;
     setCurrentAvailable(available);
-    if (tabId) retireTab(tabId);
-  }, [retireTab, tabId]);
+    if (tabId) {
+      retiredRef.current = true;
+      retireTab(tabId);
+    }
+  }, [memuReader, retireTab, tabId]);
 
-  const refreshAtom = useCallback(async () => {
+  const refreshAtom = useCallback(async (committedAtom?: AtomWithTags) => {
     if (retiredRef.current || !currentRef.current) return;
-    if (savingRef.current) {
+    if (savingRef.current || (memuReader && !activeRef.current)) {
       refreshPending.current = true;
+      ++refreshRequest.current;
       return;
     }
     refreshPending.current = false;
     const generation = loadGeneration.current;
     const request = ++refreshRequest.current;
     const startingAtom = atomRef.current;
-    const fetchedAtom = await fetchCurrentAtom().catch(error => {
-      if (generation !== loadGeneration.current || request !== refreshRequest.current) return null;
+    const superseded = () => generation !== loadGeneration.current || request !== refreshRequest.current
+      || retiredRef.current || !currentRef.current || atomRef.current !== startingAtom;
+    const fetchedAtom = committedAtom ?? await fetchCurrentAtom().catch(error => {
+      if (superseded()) return null;
       if (isMissingMemoryError(error)) return null;
       setLoadError(String(error));
       setIsLoadingAtom(false);
       throw error;
     });
-    if (generation !== loadGeneration.current || request !== refreshRequest.current || retiredRef.current
-      || !currentRef.current || atomRef.current !== startingAtom) return;
+    if (superseded()) return;
     if (savingRef.current) {
       refreshPending.current = true;
       return;
@@ -275,31 +284,43 @@ export function AtomReader({
     }
     if (fetchedAtom && cacheKey) atomDetailCache.set(cacheKey, fetchedAtom);
     else if (cacheKey) atomDetailCache.delete(cacheKey);
+    atomRef.current = fetchedAtom;
     setAtom(fetchedAtom);
     lastFetchedAt.current = fetchedAtom?.updated_at ?? null;
     setIsLoadingAtom(false);
-  }, [cacheKey, fetchCurrentAtom, retire, tabId]);
+  }, [cacheKey, fetchCurrentAtom, memuReader, retire, tabId]);
 
   useEffect(() => {
-    if (atomId.startsWith('category:')) {
-      return getTransport().subscribe<{ category_id: string }>('memu-reviews-changed', change => {
-        if (change.category_id === atomId) void refreshAtom().catch(console.error);
-      });
-    }
-    if (!atomId.startsWith('memory:')) return;
-    return getTransport().subscribe<{ id: string }>('atom-updated', updated => {
-      // WebSocket Atom payloads omit entity fields; detail remains their source of truth.
-      if (updated.id === atomId) void refreshAtom().catch(console.error);
+    if (!memuReader) return;
+    const transport = getTransport();
+    const onUpdate = transport.subscribe<{ id: string; updated_at?: string }>('atom-updated', updated => {
+      if (!updated.id.startsWith('memory:')) return;
+      const displayed = atomRef.current;
+      if (updated.id === atomId) {
+        // The list store may also receive this event, but its payload lacks full detail.
+        if (updated.updated_at) lastFetchedAt.current = updated.updated_at;
+      } else if (!categoryReader || (displayed
+        && !displayed.members?.some(member => member.id === updated.id)
+        && !displayed.citations?.some(citation => `memory:${citation.memory_id}` === updated.id))) {
+        return;
+      }
+      void refreshAtom().catch(console.error);
     });
-  }, [atomId, refreshAtom]);
-
-  useEffect(() => {
-    if (!atomId.startsWith('memory:')) return;
-    return getTransport().subscribe<{ id: string }>('memu-memory-deleted', ({ id }) => {
-      if (id !== atomId || retiredRef.current || !currentRef.current || savingRef.current) return;
-      void refreshAtom().catch(() => undefined);
+    const onReview = transport.subscribe<DossierChangeEvent>('memu-reviews-changed', change => {
+      if (memoryReader) {
+        // A prose change can add the first citation, so existing usages cannot filter it.
+        if (change.memory_id == null || change.memory_id === atomId) void refreshAtom().catch(console.error);
+      } else if (change.category_id === atomId) {
+        if (change.summaries_revision < (atomRef.current?.summaries_revision ?? 0)) return;
+        void refreshAtom(dossierAtom(change)).catch(console.error);
+      }
     });
-  }, [atomId, refreshAtom]);
+    // The published root ID may omit deleted predecessors and their links.
+    const onDelete = transport.subscribe('memu-memory-deleted', () => {
+      void refreshAtom().catch(console.error);
+    });
+    return () => { onUpdate(); onReview(); onDelete(); };
+  }, [atomId, categoryReader, memoryReader, memuReader, refreshAtom]);
 
   // Watch the atoms store for updates to the currently viewed atom
   const storeAtom = useAtomsStore((s) =>
@@ -334,7 +355,7 @@ export function AtomReader({
       .then(() => {
         if (generation !== loadGeneration.current) return;
         clearTimeout(loadingTimer);
-        if (request === refreshRequest.current) setIsLoadingAtom(false);
+        if (request === refreshRequest.current && !refreshPending.current) setIsLoadingAtom(false);
       })
       .catch((error) => {
         if (generation !== loadGeneration.current) return;
@@ -353,6 +374,10 @@ export function AtomReader({
       }
     };
   }, [atomId, cacheKey, refreshAtom, current, memuReader]);
+
+  useEffect(() => {
+    if (active && current && refreshPending.current) void refreshAtom().catch(console.error);
+  }, [active, current, refreshAtom]);
 
   // Re-fetch when store summary changes (e.g., after tag extraction)
   const storeAtomUpdatedAt = storeAtom?.updated_at;
@@ -439,20 +464,28 @@ export function AtomReader({
           }}
           onDismiss={overlayDismiss}
           onDelete={async () => {
-            if (atomId.startsWith('memory:')) {
+            if (memoryReader) {
+              const generation = loadGeneration.current;
               await getTransport().invoke('delete_memory', { id: atomId, displayed_summary: atom.content });
-              useAtomsStore.setState((state) => {
-                const atoms = state.atoms.filter((a) => a.id !== atomId);
-                const semanticSearchResults = state.semanticSearchResults?.filter((a) => a.id !== atomId) ?? null;
-                return {
-                  atoms,
-                  semanticSearchResults,
-                  totalCount: atoms.length === state.atoms.length ? state.totalCount : Math.max(0, state.totalCount - 1),
-                };
-              });
-            } else {
-              await deleteAtom(atomId, { workspace: true });
+              if (generation !== loadGeneration.current || !currentRef.current || retiredRef.current) return;
+              const ui = useUIStore.getState();
+              const tab = ui.tabs.find(tab => tab.id === tabId);
+              const entry = tab?.stack[tab.stackIndex];
+              if (tabId && (entry?.type !== 'atom' || entry.atomId !== atomId)) return;
+              refreshPending.current = false;
+              atomRef.current = null;
+              setAtom(null);
+              if (tab?.stack.length === 1) ui.closeTab(tab.id);
+              else if (tab && ui.activeTabId === tab.id) {
+                // Keep other histories (and their mounted drafts) in this tab.
+                if (tab.stackIndex > 0) ui.tabBack();
+                else ui.tabForward();
+              } else if (!tabId && activeRef.current) {
+                overlayDismiss();
+              }
+              return;
             }
+            await deleteAtom(atomId, { workspace: true });
             await fetchTags();
             if (cacheKey) atomDetailCache.delete(cacheKey);
             setAtom(null);
@@ -647,7 +680,6 @@ function AtomReaderContent({
         changes,
       );
       if (!updated) return;
-      useCanvasStore.getState().invalidateCanvasData();
       onDirtyChange(false);
       onAtomUpdated?.(updated);
       if (isMemuCategory) setMemuEditing(false);
@@ -672,7 +704,6 @@ function AtomReaderContent({
         {},
       );
       if (!updated) return;
-      useCanvasStore.getState().invalidateCanvasData();
       onDirtyChange(false);
       onAtomUpdated?.(updated);
     } finally {
@@ -795,7 +826,7 @@ function AtomReaderContent({
   }, []);
 
   const handleDelete = async () => {
-    if (retired || historical) return;
+    if (retired || historical || (isMemuMemory && (!active || isDeleting))) return;
     setIsDeleting(true);
     onSavingChange(true);
     setMemuError(null);
@@ -1183,13 +1214,14 @@ function AtomReaderContent({
 
       {/* Delete Confirmation Modal */}
       <Modal
-        isOpen={showDeleteModal && !historical}
+        isOpen={showDeleteModal && !retired && !historical && (!isMemuMemory || active)}
         onClose={() => {
           setShowDeleteModal(false);
           setMemuError(null);
         }}
         title={isMemuMemory ? 'Delete Memory' : 'Delete Atom'}
         confirmLabel={isDeleting ? 'Deleting...' : 'Delete'}
+        confirmDisabled={isMemuMemory && isDeleting}
         confirmVariant="danger"
         onConfirm={handleDelete}
       >

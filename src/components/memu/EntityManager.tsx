@@ -151,7 +151,7 @@ export function MemoryEntityControls({
   );
 }
 
-export function EntityReader({ entityId, onChanged, onDeleted, onEditingChange }: { entityId: string; onChanged?: () => void; onDeleted?: () => void; onEditingChange?: (editing: boolean) => void }) {
+export function EntityReader({ entityId, active = true, onChanged, onDeleted, onEditingChange }: { entityId: string; active?: boolean; onChanged?: () => void; onDeleted?: () => void; onEditingChange?: (editing: boolean) => void }) {
   const [entity, setEntity] = useState<EntityDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -177,6 +177,7 @@ export function EntityReader({ entityId, onChanged, onDeleted, onEditingChange }
   const removeAtomFromTabs = useUIStore(s => s.removeAtomFromTabs);
   const onChangedRef = useRef(onChanged);
   const loadGeneration = useRef(0);
+  const linksPending = useRef(false);
   const displayOnLoad = useRef<'initial' | 'refresh' | null>('initial');
   onChangedRef.current = onChanged;
 
@@ -217,15 +218,27 @@ export function EntityReader({ entityId, onChanged, onDeleted, onEditingChange }
     }
   }, [entityId]);
 
+  useEffect(() => () => {
+    loadGeneration.current += 1;
+    displayOnLoad.current = 'initial';
+  }, [load]);
+
   useEffect(() => {
     const failed = (err: unknown) => setError(err instanceof Error ? err.message : String(err));
-    const unsubscribe = getTransport().subscribe<{ id: string }>('atom-updated', atom => {
+    const refreshLinks = (atom: { id: string }) => {
       if (!atom.id.startsWith('memory:')) return;
-      void load(true).catch(failed);
-    });
-    void load().catch(failed);
-    return () => { loadGeneration.current += 1; unsubscribe(); };
-  }, [entityId, load]);
+      if (active) void load(true).catch(failed);
+      else linksPending.current = true;
+    };
+    const transport = getTransport();
+    const updated = transport.subscribe('atom-updated', refreshLinks);
+    const deleted = transport.subscribe('memu-memory-deleted', refreshLinks);
+    if (active && (linksPending.current || displayOnLoad.current === 'initial')) {
+      void load(linksPending.current).catch(failed);
+      linksPending.current = false;
+    }
+    return () => { updated(); deleted(); };
+  }, [active, load]);
 
   const refresh = async () => {
     await load();
@@ -535,7 +548,7 @@ export function EntityReader({ entityId, onChanged, onDeleted, onEditingChange }
   );
 }
 
-export function EntityManager() {
+export function EntityManager({ active = true }: { active?: boolean } = {}) {
   const [entities, setEntities] = useState<EntitySummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -668,7 +681,7 @@ export function EntityManager() {
       </aside>
       <main className="min-h-[30rem] md:min-h-0 md:overflow-hidden">
         <fieldset disabled={creatingEntity} className="m-0 h-full min-w-0 border-0 p-0">
-          {selectedId ? <EntityReader key={selectedId} entityId={selectedId} onEditingChange={setReaderEditing} onChanged={() => void loadEntities()} onDeleted={() => { setSelectedId(current => current === selectedId ? null : current); void loadEntities(); }} /> : <div className="p-6 text-sm text-[var(--color-text-tertiary)]">Select an entity.</div>}
+          {selectedId ? <EntityReader key={selectedId} entityId={selectedId} active={active} onEditingChange={setReaderEditing} onChanged={() => void loadEntities()} onDeleted={() => { setSelectedId(current => current === selectedId ? null : current); void loadEntities(); }} /> : <div className="p-6 text-sm text-[var(--color-text-tertiary)]">Select an entity.</div>}
         </fieldset>
       </main>
     </div>

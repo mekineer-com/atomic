@@ -2,6 +2,7 @@
 
 use crate::export_jobs::ExportJobManager;
 use crate::log_buffer::LogBuffer;
+use atomic_core::agent::MemuCommittedChange;
 use atomic_core::{AtomicCore, DatabaseManager};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -335,6 +336,9 @@ pub enum ServerEvent {
         category_id: String,
         summaries_revision: i64,
         pending: bool,
+        category: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_id: Option<String>,
         user_id: String,
         soul_id: String,
     },
@@ -540,12 +544,63 @@ impl ServerEvent {
         self
     }
 
+    pub(crate) fn from_memu_commit(
+        change: MemuCommittedChange,
+        user_id: String,
+        soul_id: String,
+    ) -> Option<Self> {
+        use crate::routes::memu_proxy::{atom_from_node, is_memu_id};
+
+        Some(match change {
+            MemuCommittedChange::Updated { node, previous_summary, memory_id } => {
+                let id = node["id"].as_str()?;
+                if id.starts_with("category:") {
+                    let Some(summaries_revision) = node["summaries_revision"].as_i64() else {
+                        tracing::warn!(category_id = id, "Committed dossier has no review revision");
+                        return None;
+                    };
+                    Self::MemuReviewsChanged {
+                        category_id: id.to_string(),
+                        summaries_revision,
+                        pending: node["summary"] != node["approved_summary"]
+                            || node["description"] != node["approved_description"],
+                        category: node,
+                        memory_id: memory_id.map(|id| canonical_memory_id(&id)),
+                        user_id,
+                        soul_id,
+                    }
+                } else if id.starts_with("memory:") {
+                    let mut atom = atom_from_node(&node);
+                    if let Some(previous_summary) = previous_summary {
+                        atom["previous_summary"] = previous_summary.into();
+                    }
+                    Self::MemuMemoryEdited { atom, user_id, soul_id }
+                } else if is_memu_id(id) {
+                    Self::AtomUpdated {
+                        atom: serde_json::from_value(atom_from_node(&node)).ok()?,
+                        user_id: Some(user_id),
+                        soul_id: Some(soul_id),
+                        database_id: None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            MemuCommittedChange::Deleted { id, by_agent } => Self::MemuMemoryDeleted {
+                id: canonical_memory_id(&id),
+                user_id,
+                soul_id,
+                by_agent,
+            },
+        })
+    }
+
     pub fn from_chat(
         event: atomic_core::ChatEvent,
         database_id: String,
         owner: Option<(String, String)>,
-    ) -> Self {
-        match event {
+    ) -> Option<Self> {
+        Some(match event {
             atomic_core::ChatEvent::StreamDelta {
                 conversation_id,
                 content,
@@ -608,16 +663,8 @@ impl ServerEvent {
                 soul_id: owner.as_ref().map(|(_, soul_id)| soul_id.clone()),
                 database_id: Some(database_id),
             },
-            atomic_core::ChatEvent::MemuMemoryDeleted { id, user_id, soul_id } => {
-                Self::MemuMemoryDeleted { id, user_id, soul_id, by_agent: true }
-            }
-            atomic_core::ChatEvent::MemuMemoryEdited { node, previous_summary, user_id, soul_id } => {
-                let mut atom = crate::routes::memu_proxy::atom_from_node(&node);
-                atom["previous_summary"] = previous_summary.into();
-                Self::MemuMemoryEdited { atom, user_id, soul_id }
-            }
-            atomic_core::ChatEvent::MemuReviewsChanged { category_id, summaries_revision, pending, user_id, soul_id } => {
-                Self::MemuReviewsChanged { category_id, summaries_revision, pending, user_id, soul_id }
+            atomic_core::ChatEvent::MemuCommitted { change, user_id, soul_id } => {
+                return Self::from_memu_commit(change, user_id, soul_id);
             }
             atomic_core::ChatEvent::AtomPipelineEvent { event, .. } => {
                 Self::from(event).with_database_id(database_id)
@@ -630,8 +677,12 @@ impl ServerEvent {
                 conversation_id,
                 error,
             },
-        }
+        })
     }
+}
+
+fn canonical_memory_id(id: &str) -> String {
+    format!("memory:{}", id.strip_prefix("memory:").unwrap_or(id))
 }
 
 impl From<atomic_core::EmbeddingEvent> for ServerEvent {
@@ -858,12 +909,46 @@ mod tests {
     }
 
     #[test]
+    fn memu_membership_has_the_same_scoped_wire_event_for_manual_and_chat() {
+        let category = serde_json::json!({
+            "id": "category:c1", "summaries_revision": 5,
+            "summary": "Current", "approved_summary": "Approved",
+            "members": [{"id": "memory:m1"}]
+        });
+        let change = |memory_id: &str| MemuCommittedChange::Updated {
+            node: category.clone(),
+            previous_summary: None,
+            memory_id: Some(memory_id.into()),
+        };
+        let manual = ServerEvent::from_memu_commit(change("m1"), "owner".into(), "soul".into())
+            .unwrap();
+        let chat = ServerEvent::from_chat(
+            atomic_core::ChatEvent::MemuCommitted {
+                change: change("memory:m1"),
+                user_id: "owner".into(),
+                soul_id: "soul".into(),
+            },
+            "workspace".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(chat.owner(), Some(("owner", "soul")));
+        assert_eq!(chat.database_id(), None);
+        let wire = serde_json::to_value(chat).unwrap();
+        assert_eq!(wire, serde_json::to_value(manual).unwrap());
+        assert_eq!(wire["type"], "MemuReviewsChanged");
+        assert_eq!(wire["memory_id"], "memory:m1");
+        assert_eq!(wire["pending"], true);
+        assert_eq!(wire["category"], category);
+    }
+
+    #[test]
     fn test_chat_stream_delta_conversion() {
         let event = atomic_core::ChatEvent::StreamDelta {
             conversation_id: "c1".into(),
             content: "hello".into(),
         };
-        match ServerEvent::from_chat(event, "default".into(), None) {
+        match ServerEvent::from_chat(event, "default".into(), None).unwrap() {
             ServerEvent::ChatStreamDelta {
                 conversation_id,
                 content,
@@ -897,7 +982,7 @@ mod tests {
             tool_name: "search".into(),
             tool_input: serde_json::json!({"query": "test"}),
         };
-        match ServerEvent::from_chat(event, "default".into(), None) {
+        match ServerEvent::from_chat(event, "default".into(), None).unwrap() {
             ServerEvent::ChatToolStart {
                 conversation_id,
                 tool_name,
@@ -918,7 +1003,7 @@ mod tests {
             conversation_id: "c3".into(),
             error: "api failed".into(),
         };
-        match ServerEvent::from_chat(event, "default".into(), None) {
+        match ServerEvent::from_chat(event, "default".into(), None).unwrap() {
             ServerEvent::ChatError {
                 conversation_id,
                 error,
@@ -940,7 +1025,7 @@ mod tests {
             },
         };
         assert_eq!(
-            ServerEvent::from_chat(event, "workspace".into(), None).database_id(),
+            ServerEvent::from_chat(event, "workspace".into(), None).unwrap().database_id(),
             Some("workspace")
         );
     }

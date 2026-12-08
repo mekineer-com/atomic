@@ -24,6 +24,153 @@ afterEach(() => {
 });
 
 describe('PendingReviewPanel', () => {
+  it('applies out-of-order revisions to distinct dossiers without retiring on unchanged editable fields', async () => {
+    const first = { id: 'category:c1', label: 'First', summary: 'First proposal', members: [], citations: [] };
+    const second = { ...first, id: 'category:c2', label: 'Second', summary: 'Second proposal' };
+    transport.invoke.mockResolvedValue({ items: [], categories: [first, second], soul_summaries: [], summaries_revision: 1 });
+    const onStale = vi.fn();
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const publish = (category: typeof first, summaries_revision: number, pending = true) =>
+      transport.listeners.get('memu-reviews-changed')?.({ category_id: category.id, summaries_revision, pending, category });
+    try {
+      await act(async () => { root.render(<PendingReviewPanel onStale={onStale} />); });
+      const title = container.querySelector('input')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(title, 'Local title');
+        title.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        publish({ ...second, summary: 'Latest second' }, 4);
+        publish(first, 3, false);
+        publish({ ...second, summary: 'Older second' }, 2);
+      });
+      expect(onStale).not.toHaveBeenCalled();
+      expect([...container.querySelectorAll('input')].map(input => input.value)).toEqual(['Second']);
+      expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')?.value).toBe('Latest second');
+      await act(async () => {
+        [...container.querySelectorAll('button')].find(button => button.textContent === 'Approve')!.click();
+      });
+      expect(transport.invoke).toHaveBeenLastCalledWith('approve_category', expect.objectContaining({ summaries_revision: 4 }));
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
+  it('re-reads a legacy Rust dossier event without dereferencing missing detail', async () => {
+    const memory = { id: 'memory:m1', summary: 'Pending memory', memory_type: 'knowledge' };
+    const initial = { items: [memory], categories: [], soul_summaries: [], summaries_revision: 1 };
+    transport.invoke.mockResolvedValueOnce(initial).mockResolvedValueOnce({
+      ...initial, summaries_revision: 2,
+      categories: [{ id: 'category:c1', label: 'Loaded from review list', summary: 'Proposal' }],
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const draft = container.querySelector('textarea')!;
+      const edit = (summary: string) => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, summary);
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await act(async () => { edit('Local draft'); });
+      await act(async () => {
+        const event = normalizeServerEvent({
+          type: 'MemuReviewsChanged', category_id: 'category:c1', summaries_revision: 2, pending: true,
+        })!;
+        transport.listeners.get(event.event)?.(event.payload);
+      });
+      expect(draft.value).toBe('Local draft');
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => { edit(memory.summary); });
+      expect(transport.invoke).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('input')?.value).toBe('Loaded from review list');
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+  it('patches dossier comparisons and citation badges without resetting filing or unrelated drafts', async () => {
+    const category = {
+      id: 'category:c1', label: 'Field notes', summary: 'Proposed', approved_summary: 'Approved',
+      members: [], citations: [],
+    };
+    transport.invoke.mockResolvedValue({
+      items: [{ id: 'memory:m1', memory_ref: 42, summary: 'Evidence', memory_type: 'knowledge' }],
+      categories: [category], soul_summaries: [], summaries_revision: 1,
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const publish = (detail: object, revision: number, membership = false) => act(async () => {
+      transport.listeners.get('memu-reviews-changed')?.({
+        category_id: category.id, category: detail, summaries_revision: revision, pending: true,
+        ...(membership ? { memory_id: 'memory:m1' } : {}),
+      });
+    });
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const memory = container.querySelector('textarea')!;
+      const draft = container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')!;
+      const edit = (field: HTMLTextAreaElement, value: string) => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      await act(async () => { edit(memory, 'Local memory'); edit(draft, 'Local dossier'); });
+      const filed = { ...category, members: [{ id: 'memory:m1', memory_ref: '[M42]' }] };
+      await publish(filed, 2, true);
+      expect(container.textContent).toContain('Used by');
+      expect(draft.value).toBe('Local dossier');
+      expect(draft.readOnly).toBe(false);
+      await publish(category, 3, true);
+      await publish(filed, 2, true); // Delayed attach must not undo the later detach.
+      expect(container.textContent).not.toContain('Used by');
+      await act(async () => { edit(draft, 'Proposed'); });
+      const citation = { ref: '[M42]', memory_id: 'm1', summary: 'Evidence' };
+      await publish({ ...category, summary: 'Cites [M42]', approved_summary: 'Last approved', citations: [citation] }, 4);
+      expect(draft.value).toBe('Cites [M42]');
+      expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Approved summary"]')?.value).toBe('Last approved');
+      const button = [...memory.closest('article')!.querySelectorAll('button')].find(button => button.textContent === 'Delete')!;
+      expect(button.disabled).toBe(true);
+      await publish(category, 5);
+      expect(button.disabled).toBe(false);
+      expect(memory.value).toBe('Local memory');
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
+  it('coalesces hidden deletion reads and adds receipts without dropping a surviving draft', async () => {
+    const items = ['m1', 'm2', 'm3'].map(id => ({ id: `memory:${id}`, summary: id, memory_type: 'knowledge' }));
+    const initial = { items, categories: [], soul_summaries: [], summaries_revision: 1 };
+    transport.invoke.mockResolvedValueOnce(initial).mockResolvedValueOnce({
+      ...initial, items: [items[0]], recent_removals: [{ memory_id: 'm3', memory_ref: 42 }],
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const draft = container.querySelector('textarea')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Local draft');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+        root.render(<PendingReviewPanel active={false} />);
+      });
+      await act(async () => {
+        for (const id of ['memory:m2', 'memory:m3']) {
+          transport.listeners.get('memu-memory-deleted')?.({ id, by_agent: true });
+        }
+      });
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      expect(container.querySelectorAll('textarea')).toHaveLength(1);
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      expect(transport.invoke).toHaveBeenCalledTimes(2);
+      expect(container.querySelector('details')?.textContent).toContain('[M42]');
+      expect(draft.value).toBe('Local draft');
+      expect(draft.readOnly).toBe(false);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
   it('shows the latest agent edit and lists removals without a restore action', async () => {
     transport.invoke.mockResolvedValue({
       items: [{ id: 'memory:m1', summary: 'Kept fact', previous_summary: 'Old wording' }],
@@ -126,6 +273,7 @@ describe('PendingReviewPanel', () => {
     await act(async () => {
       transport.listeners.get('memu-reviews-changed')?.({
         category_id: 'category:c1',
+        category: { id: 'category:c1', summary: 'Approved now', members: [], citations: [] },
         summaries_revision: 2,
         pending: false,
       });
@@ -258,6 +406,7 @@ describe('PendingReviewPanel', () => {
     await act(async () => {
       transport.listeners.get('memu-reviews-changed')?.({
         category_id: 'category:c1',
+        category: { id: 'category:c1', summary: 'External proposal', members: [], citations: [] },
         summaries_revision: 2,
         pending: true,
       });
@@ -272,6 +421,7 @@ describe('PendingReviewPanel', () => {
     await act(async () => {
       transport.listeners.get('memu-reviews-changed')?.({
         category_id: 'category:c1',
+        category: { id: 'category:c1', summary: 'Approved elsewhere', members: [], citations: [] },
         summaries_revision: 3,
         pending: false,
       });
@@ -322,15 +472,21 @@ describe('PendingReviewPanel', () => {
 
   it('adds a Soul-edited memory and advances its before/after pair without replacing another draft', async () => {
     transport.invoke.mockResolvedValue({ items: [{ id: 'memory:other', summary: 'Other memory' }],
-      categories: [], soul_summaries: [], summaries_revision: 1 });
+      categories: [{
+        id: 'category:c1', label: 'Field notes', summary: 'See [M27]',
+        citations: [{ ref: '[M27]', memory_id: 'm2', summary: 'First' }],
+      }], soul_summaries: [], summaries_revision: 1 });
     const container = document.createElement('div');
     const root = createRoot(container);
     try {
       await act(async () => { root.render(<PendingReviewPanel />); });
       const draft = container.querySelector('textarea')!;
+      const dossierDraft = container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')!;
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Local draft');
         draft.dispatchEvent(new Event('input', { bubbles: true }));
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(dossierDraft, 'Local dossier');
+        dossierDraft.dispatchEvent(new Event('input', { bubbles: true }));
       });
       for (const [before, after] of [['First', 'Second'], ['Second', 'Third']]) {
         const change = normalizeServerEvent({ type: 'MemuMemoryEdited', atom: {
@@ -340,9 +496,10 @@ describe('PendingReviewPanel', () => {
         await act(async () => { transport.listeners.get(change.event)?.(change.payload); });
         expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Before last edit"]')?.value).toBe(before);
         expect(container.querySelector<HTMLTextAreaElement>('[aria-label="After"]')?.value).toBe(after);
-        expect(container.textContent).toContain('M27');
+        expect([...container.querySelectorAll('button')].find(button => button.textContent === 'M27')?.title).toBe(after);
         expect(draft.value).toBe('Local draft');
         expect(draft.readOnly).toBe(false);
+        expect(dossierDraft.value).toBe('Local dossier');
       }
       expect(transport.invoke).toHaveBeenCalledTimes(1);
     } finally {
