@@ -5,7 +5,7 @@ import {
   TRANSPORT_CHANGED_EVENT,
   TRANSPORT_CONNECTION_EVENT,
 } from '../lib/transport';
-import { dossierAtom, useAtomsStore, type DossierChangeEvent } from '../stores/atoms';
+import { dossierAtom, matchesMemoryScope, useAtomsStore, type DossierChangeEvent, type MemoryCreatedEvent } from '../stores/atoms';
 import { useTagsStore } from '../stores/tags';
 import { useUIStore } from '../stores/ui';
 import { useEmbeddingProgressStore } from '../stores/embedding-progress';
@@ -114,6 +114,12 @@ export function useEmbeddingEvents() {
         useAtomsStore.getState().addAtom(payload);
         useCanvasStore.getState().invalidateCanvasData();
         scheduleStatusReconcile();
+      }));
+
+      unsubs.push(transport.subscribe<MemoryCreatedEvent>('memu-memory-created', change => {
+        if (useUIStore.getState().knowledgeSource !== 'memories' || !matchesMemoryScope(change)) return;
+        useAtomsStore.getState().applyMemoryCreation(change.atom);
+        useCanvasStore.getState().invalidateCanvasData();
       }));
 
       unsubs.push(transport.subscribe<AtomWithTags>('atom-updated', (payload) => {

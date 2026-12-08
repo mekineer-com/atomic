@@ -86,6 +86,17 @@ export interface AtomWithTags extends Atom {
   tags: Tag[];
 }
 
+export interface MemoryCreatedEvent {
+  atom: AtomWithTags & { approved_at: string | null };
+  user_id: string;
+  soul_id: string;
+}
+
+export function matchesMemoryScope({ user_id, soul_id }: MemoryCreatedEvent): boolean {
+  const identity = currentIdentity();
+  return identity !== null && identity.userId === user_id && identity.soulId === soul_id;
+}
+
 export interface DossierChangeDetail extends DossierFields {
   id: string;
   label: string;
@@ -221,7 +232,7 @@ interface AtomsStore {
   availableSources: SourceInfo[];
 
   // Existing methods
-  fetchAtoms: () => Promise<void>;
+  fetchAtoms: (tagId?: string) => Promise<void>;
   fetchAtomsByTag: (tagId: string) => Promise<void>;
   fetchNextPage: () => Promise<void>;
   createAtom: (content: string, sourceUrl?: string, tagIds?: string[]) => Promise<AtomWithTags>;
@@ -239,6 +250,7 @@ interface AtomsStore {
   batchUpdateAtomStatuses: (updates: Array<{atomId: string, status: string}>) => void;
   updateTaggingStatus: (atomId: string, status: string) => void;
   addAtom: (atom: AtomWithTags) => void;
+  applyMemoryCreation: (atom: AtomWithTags) => void;
   applyMemoryEdit: (atom: AtomWithTags) => void;
   applyMemoryMembership: (change: DossierChangeEvent) => void;
   search: (query: string) => Promise<void>;
@@ -271,6 +283,7 @@ function toSummary(atom: AtomWithTags): AtomSummary {
     created_at: atom.created_at,
     updated_at: atom.updated_at,
     approved_at: atom.approved_at,
+    memory_ref: atom.memory_ref,
     description: atom.description,
     approved_description: atom.approved_description,
     approved_summary: atom.approved_summary,
@@ -330,6 +343,9 @@ function updateMemoryPage(state: AtomsStore, atom: AtomWithTags) {
   };
 }
 
+let memoryCreationVersion = 0;
+let firstPageRequest = 0;
+
 export const useAtomsStore = create<AtomsStore>((set, get) => ({
   atoms: [],
   totalCount: 0,
@@ -356,25 +372,41 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
   sortOrder: 'desc' as SortOrder,
   availableSources: [],
 
-  fetchAtoms: async () => {
+  fetchAtoms: async (tagId) => {
     const { sourceFilter, sourceValue, sortBy, sortOrder, atoms: existingAtoms } = get();
     const isRefresh = existingAtoms.length > 0;
+    const identity = useUIStore.getState().knowledgeSource === 'memories' ? currentIdentity() : null;
+    const request = ++firstPageRequest;
+    const stillCurrent = () => {
+      if (!identity) return true;
+      const current = currentIdentity();
+      return request === firstPageRequest && useUIStore.getState().knowledgeSource === 'memories'
+        && current?.userId === identity.userId && current.soulId === identity.soulId;
+    };
     // Only the "default" query — no source filter, default sort — gets cached
     // and hydrated. Everything else is situational (search, filtered views)
     // and the cache would churn without buying much.
     const isDefaultQuery =
-      sourceFilter === 'all' && !sourceValue && sortBy === 'updated' && sortOrder === 'desc';
+      !tagId && sourceFilter === 'all' && !sourceValue && sortBy === 'updated' && sortOrder === 'desc';
     set({
       ...(isRefresh ? {} : { atoms: [], isLoadingInitial: true }),
-      error: null, currentTagFilter: null, currentOffset: 0, nextCursor: null, nextCursorId: null,
+      error: null, currentTagFilter: tagId ?? null, currentOffset: 0, nextCursor: null, nextCursorId: null,
     });
     try {
       const args: Record<string, unknown> = { limit: PAGE_SIZE, offset: 0 };
+      if (tagId) args.tagId = tagId;
       if (sourceFilter !== 'all') args.source = sourceFilter;
       if (sourceValue) args.sourceValue = sourceValue;
       if (sortBy !== 'updated') args.sortBy = sortBy;
       if (sortOrder !== 'desc') args.sortOrder = sortOrder;
-      const result = await getTransport().invoke<PaginatedAtoms>('list_atoms', args);
+      let result: PaginatedAtoms;
+      let version: number;
+      do {
+        version = memoryCreationVersion;
+        result = await getTransport().invoke<PaginatedAtoms>('list_atoms', args);
+        if (!stillCurrent()) return;
+        // A snapshot started before a creation can omit the row and its count.
+      } while (identity && version !== memoryCreationVersion);
       const atoms = uniqueAtomsById(result.atoms);
       set({
         atoms,
@@ -398,7 +430,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
         }
       }
     } catch (error) {
-      set({ error: String(error), isLoadingInitial: false });
+      if (stillCurrent()) set({ error: String(error), isLoadingInitial: false });
     }
   },
 
@@ -429,35 +461,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
     });
   },
 
-  fetchAtomsByTag: async (tagId: string) => {
-    const { sourceFilter, sourceValue, sortBy, sortOrder, atoms: existingAtoms } = get();
-    const isRefresh = existingAtoms.length > 0;
-    set({
-      ...(isRefresh ? {} : { atoms: [], isLoadingInitial: true }),
-      error: null, currentTagFilter: tagId, currentOffset: 0, nextCursor: null, nextCursorId: null,
-    });
-    try {
-      const args: Record<string, unknown> = { tagId, limit: PAGE_SIZE, offset: 0 };
-      if (sourceFilter !== 'all') args.source = sourceFilter;
-      if (sourceValue) args.sourceValue = sourceValue;
-      if (sortBy !== 'updated') args.sortBy = sortBy;
-      if (sortOrder !== 'desc') args.sortOrder = sortOrder;
-      const result = await getTransport().invoke<PaginatedAtoms>('list_atoms', args);
-      const atoms = uniqueAtomsById(result.atoms);
-      set({
-        atoms,
-        totalCount: result.total_count,
-        currentOffset: atoms.length,
-        hasMore: atoms.length < result.total_count,
-        isLoadingInitial: false,
-        nextCursor: result.next_cursor ?? null,
-        nextCursorId: result.next_cursor_id ?? null,
-        initialLoadComplete: true,
-      });
-    } catch (error) {
-      set({ error: String(error), isLoadingInitial: false });
-    }
-  },
+  fetchAtomsByTag: (tagId) => get().fetchAtoms(tagId),
 
   fetchNextPage: async () => {
     const { hasMore, isLoadingMore, atoms, currentTagFilter, nextCursor, nextCursorId, sourceFilter, sourceValue, sortBy, sortOrder } = get();
@@ -509,6 +513,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
 
   createAtom: async (content: string, sourceUrl?: string, tagIds?: string[]) => {
     const source = useUIStore.getState().knowledgeSource;
+    const identity = source === 'memories' ? currentIdentity() : null;
     set({ error: null });
     try {
       const atom = await getTransport().invoke<AtomWithTags>('create_atom', {
@@ -517,6 +522,13 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
         tagIds: tagIds || [],
       });
       if (useUIStore.getState().knowledgeSource !== source) return atom;
+      if (identity) {
+        const current = currentIdentity();
+        if (current?.userId === identity.userId && current.soulId === identity.soulId) {
+          get().applyMemoryCreation(atom);
+        }
+        return atom;
+      }
       const summary = toSummary(atom);
       // Prepend summary to list and bump total count
       set((state) => {
@@ -656,6 +668,16 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
 
   applyMemoryEdit: (atom) => {
     set(state => state.initialLoadComplete ? updateMemoryPage(state, atom) : state);
+  },
+
+  applyMemoryCreation: (atom) => {
+    const state = get();
+    if (state.atoms.some(row => row.id === atom.id)) return;
+    const page = updateMemoryPage(state, atom);
+    if (page === state) return;
+    memoryCreationVersion += 1;
+    const totalCount = state.totalCount + 1;
+    set({ ...page, totalCount, hasMore: page.atoms.length < totalCount });
   },
 
   applyMemoryMembership: (change) => {

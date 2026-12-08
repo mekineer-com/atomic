@@ -553,7 +553,16 @@ mod tests {
         )
         .unwrap();
         let tools = frame["result"]["tools"].as_array().unwrap();
-        assert!(!tools.iter().any(|tool| tool["name"] == "create_atom"));
+        let create = &tools.iter().find(|tool| tool["name"] == "create_atom").unwrap()["inputSchema"];
+        let required = create["required"].as_array().unwrap();
+        assert_eq!(required.len(), 2);
+        assert!(required.contains(&json!("content")));
+        assert!(required.contains(&json!("memory_type")));
+        assert_eq!(create["properties"]["memory_type"]["enum"],
+            json!(["profile", "behavior", "social", "knowledge", "episode"]));
+        for field in ["content", "source_role", "day"] {
+            assert_eq!(create["properties"][field]["type"], "string");
+        }
         assert_eq!(
             tools
                 .iter()

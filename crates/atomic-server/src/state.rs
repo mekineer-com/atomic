@@ -353,6 +353,11 @@ pub enum ServerEvent {
         soul_id: String,
         by_agent: bool,
     },
+    MemuMemoryCreated {
+        atom: serde_json::Value,
+        user_id: String,
+        soul_id: String,
+    },
     MemuMemoryEdited {
         atom: serde_json::Value,
         user_id: String,
@@ -523,6 +528,7 @@ impl ServerEvent {
             | Self::MemuSoulSummaryChanged {
                 user_id, soul_id, ..
             }
+            | Self::MemuMemoryCreated { user_id, soul_id, .. }
             | Self::MemuMemoryEdited { user_id, soul_id, .. }
             | Self::MemuMemoryDeleted {
                 user_id, soul_id, ..
@@ -552,6 +558,9 @@ impl ServerEvent {
         use crate::routes::memu_proxy::atom_from_node;
 
         Some(match change {
+            MemuCommittedChange::Created { node } => Self::MemuMemoryCreated {
+                atom: atom_from_node(&node), user_id, soul_id,
+            },
             MemuCommittedChange::Updated { node, previous_summary, memory_id } => {
                 let id = node["id"].as_str()?;
                 if id.starts_with("category:") {

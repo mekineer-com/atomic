@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FocusEvent } from 'react';
 import { getTransport } from '../../lib/transport';
 import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsage, MemoryCitation } from '../../stores/atoms';
+import { matchesMemoryScope, type MemoryCreatedEvent } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
 import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
 
@@ -314,6 +315,20 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         : current.soul_summaries.map((row) => row.kind === change.kind ? { ...row, ...change } : row),
     }));
   }), [markStale]);
+
+  useEffect(() => getTransport().subscribe<MemoryCreatedEvent>('memu-memory-created', change => {
+    const { atom } = change;
+    if (stale.current || !matchesMemoryScope(change) || atom.approved_at !== null) return;
+    reviewEvents.current += 1;
+    setReviews(current => current.items.some(item => item.id === atom.id) ? current : {
+      ...current,
+      items: [...current.items, {
+        id: atom.id, summary: atom.content, memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
+        category_ids: atom.tags.map(tag => tag.id.slice('category:'.length)),
+        category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
+      }],
+    });
+  }), []);
 
   useEffect(() => getTransport().subscribe<AtomWithTags & { previous_summary?: string }>('atom-updated', (atom) => {
     if (stale.current || !atom.id.startsWith('memory:')) return;

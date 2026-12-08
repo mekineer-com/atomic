@@ -455,7 +455,11 @@ pub async fn create_atom(
         )
         .await
         {
-            Ok(node) => HttpResponse::Created().json(memu_proxy::atom_from_node(&node)),
+            Ok(node) => {
+                let atom = memu_proxy::atom_from_node(&node);
+                super::memu_reviews::broadcast_commit(&state, &config, atomic_core::agent::MemuCommittedChange::Created { node });
+                HttpResponse::Created().json(atom)
+            }
             Err(response) => response,
         };
     }

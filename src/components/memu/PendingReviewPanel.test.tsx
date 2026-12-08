@@ -24,6 +24,44 @@ afterEach(() => {
 });
 
 describe('PendingReviewPanel', () => {
+  it('adds only scoped pending creations, once and with no Before text', async () => {
+    sessionStorage.setItem('openalma.user', 'TestOwner');
+    sessionStorage.setItem('openalma.soul', 'TestSoul');
+    transport.invoke.mockResolvedValue({
+      items: [{ id: 'memory:existing', summary: 'Existing sketch', memory_type: 'knowledge' }],
+      categories: [], soul_summaries: [], summaries_revision: 1,
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const publish = (id: string, approved_at: string | null, soul_id = 'TestSoul') => {
+      const event = normalizeServerEvent({
+        type: 'MemuMemoryCreated', user_id: 'TestOwner', soul_id,
+        atom: { id, approved_at, content: 'A kite crossed the observatory.', source: 'episode', tags: [], memory_ref: 42 },
+      });
+      if (event) transport.listeners.get(event.event)?.(event.payload);
+    };
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const draft = container.querySelector('textarea')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Unfinished sketch');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+        publish('memory:approved', '2026-12-08T10:00:00Z');
+        publish('memory:other', null, 'OtherSoul');
+        publish('memory:kite', null);
+        publish('memory:kite', null);
+      });
+      expect([...container.querySelectorAll('textarea')].map(row => row.value))
+        .toEqual(['Unfinished sketch', 'A kite crossed the observatory.']);
+      expect(container.textContent).toContain('episode');
+      expect(container.querySelector('[aria-label="Before last edit"]')).toBeNull();
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => { root.unmount(); });
+      sessionStorage.clear();
+    }
+  });
+
   it('applies out-of-order revisions to distinct dossiers without retiring on unchanged editable fields', async () => {
     const first = { id: 'category:c1', label: 'First', summary: 'First proposal', members: [], citations: [] };
     const second = { ...first, id: 'category:c2', label: 'Second', summary: 'Second proposal' };

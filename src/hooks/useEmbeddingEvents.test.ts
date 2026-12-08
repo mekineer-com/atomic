@@ -6,6 +6,7 @@ import { useAtomsStore, type AtomSummary, type SemanticSearchResult } from '../s
 import { useCanvasStore } from '../stores/canvas';
 import { useTagsStore } from '../stores/tags';
 import { useUIStore } from '../stores/ui';
+import { normalizeServerEvent } from '../lib/transport/event-normalizer';
 
 const { handlers, invoke } = vi.hoisted(() => ({
   handlers: new Map<string, (event: {id: string} | Record<string, unknown>) => void>(),
@@ -21,6 +22,52 @@ vi.mock('../lib/transport', () => {
   };
 });
 vi.mock('../lib/openalma-identity', () => ({ currentIdentity: () => ({ userId: 'TestOwner', soulId: 'TestSoul' }) }));
+
+it.each([true, false])('inserts committed memories once (HTTP first: %s)', async (httpFirst) => {
+  const previous = useAtomsStore.getState();
+  const previousSource = useUIStore.getState().knowledgeSource;
+  const root = createRoot(document.createElement('div'));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  function Subscriber() { useEmbeddingEvents(); return null; }
+  const approved = { id: 'memory:atlas', source: 'knowledge', approved_at: '2026-12-08T10:00:00Z',
+    updated_at: '2026-12-08T10:00:00Z', tags: [] };
+  const pending = { ...approved, id: 'memory:kite', source: 'episode', approved_at: null,
+    published_at: '2026-12-06', memory_ref: 42 };
+  const publish = (atom: object, soul_id = 'TestSoul') => {
+    const event = normalizeServerEvent({ type: 'MemuMemoryCreated', atom, user_id: 'TestOwner', soul_id });
+    if (event) handlers.get(event.event)?.(event.payload as Record<string, unknown>);
+  };
+  try {
+    invoke.mockResolvedValue({ databases: [] });
+    useUIStore.setState({ knowledgeSource: 'memories' });
+    useAtomsStore.getState().reset();
+    useAtomsStore.setState({ initialLoadComplete: true });
+    await act(async () => root.render(createElement(Subscriber)));
+    const invalidation = useCanvasStore.getState().canvasInvalidation;
+    publish(pending, 'OtherSoul');
+    expect(useCanvasStore.getState().canvasInvalidation).toBe(invalidation);
+    expect(useAtomsStore.getState().atoms).toEqual([]);
+    useAtomsStore.setState({ currentTagFilter: 'category:observatory' });
+    publish({ ...pending, id: 'memory:unfiled' });
+    expect(useCanvasStore.getState().canvasInvalidation).toBe(invalidation + 1);
+    expect(useAtomsStore.getState().atoms).toEqual([]);
+    useAtomsStore.setState({ currentTagFilter: null });
+    invoke.mockResolvedValueOnce(approved);
+    if (!httpFirst) publish(approved);
+    await useAtomsStore.getState().createAtom('A fictional star atlas.');
+    if (httpFirst) publish(approved);
+    publish(pending);
+    publish(pending);
+    expect(useAtomsStore.getState()).toMatchObject({
+      atoms: [pending, approved], totalCount: 2, currentOffset: 2, hasMore: false,
+    });
+  } finally {
+    await act(async () => root.unmount());
+    useAtomsStore.setState(previous);
+    useUIStore.setState({ knowledgeSource: previousSource });
+    vi.unstubAllGlobals();
+  }
+});
 
 it('removes a deleted memory from the list and search without mounting Approvals', async () => {
   const previous = useAtomsStore.getState();

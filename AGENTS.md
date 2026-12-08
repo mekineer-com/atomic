@@ -223,7 +223,7 @@ Dossier review mutations also carry the loaded title and description through the
 
 **Identity.** Frontend identity lives in `src/lib/openalma-identity.ts` — owner + souls are fetched from the server (`get_openalma_owner`, `get_openalma_souls`); first use confirms owner + first soul together; soul selection persists in `localStorage`, per-tab identity in `sessionStorage`. Soul creation goes through `create_openalma_soul`.
 
-**mcp integration surface.** Atomic calls mcp-memu-server's `/integration/atomic/*` endpoints (session bootstrap/end, chat profile, atoms, tags, entities, canvas source, approved human memory creation) — inventory in `mcp-memu-server/INDEX.md`. Per-request owner+soul validation is intentionally uncached.
+**mcp integration surface.** Atomic calls mcp-memu-server's `/integration/atomic/*` endpoints (session bootstrap/end, chat profile, atoms, tags, entities, canvas source, approved human memory creation and pending typed chat memory creation) — inventory in `mcp-memu-server/INDEX.md`. Per-request owner+soul validation is intentionally uncached.
 
 **Lifecycle.** When started through the OpenAlma launcher, Atomic owns its child lifecycle directly (no implicit Cargo). Production prefers `atomic/target/server/atomic-server`; an existing `atomic/target/debug/atomic-server` is the readiness/Settings/Start fallback.
 

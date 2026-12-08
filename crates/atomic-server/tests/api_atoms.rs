@@ -157,7 +157,7 @@ async fn fake_chat_completion_with_memu_write_tools(body: web::Json<Value>) -> H
         .collect();
     assert!(tool_names.contains(&"search_atoms"));
     assert!(tool_names.contains(&"get_atom"));
-    assert!(!tool_names.contains(&"create_atom"));
+    assert!(tool_names.contains(&"create_atom"));
     assert!(tool_names.contains(&"edit_atom"));
     HttpResponse::Ok()
         .content_type("text/event-stream")
@@ -284,6 +284,29 @@ struct MemuEndState {
     capacity: AtomicUsize,
     cli: AtomicBool,
     admission_error: Mutex<String>,
+    chat_creations: Mutex<Vec<Value>>,
+}
+
+async fn memu_chat_memory_create(
+    state: web::Data<MemuEndState>,
+    body: web::Json<Value>,
+) -> HttpResponse {
+    let body = body.into_inner();
+    state.chat_creations.lock().unwrap().push(body.clone());
+    HttpResponse::Created().json(json!({
+        "id": "memory:chat-created",
+        "kind": "memory",
+        "label": "Fictional episode",
+        "summary": body["text"],
+        "memory_type": body["memory_type"],
+        "memory_ref": 42,
+        "happened_at": "2026-07-03T00:00:00Z",
+        "approved_at": null,
+        "created_at": "2026-07-04T00:00:00Z",
+        "updated_at": "2026-07-04T00:00:00Z",
+        "category_ids": [],
+        "category_names": []
+    }))
 }
 
 async fn memu_session_end(state: web::Data<MemuEndState>, body: web::Json<Value>) -> HttpResponse {
@@ -306,6 +329,7 @@ async fn memu_memory_create(
     state.creations.lock().unwrap().push(body.clone());
     HttpResponse::Created().json(json!({
         "id": "memory:human-created",
+        "approved_at": "2026-07-04T00:00:00Z",
         "label": "Human memory",
         "summary": body["text"],
         "memory_type": "knowledge",
@@ -362,6 +386,7 @@ fn start_memu_stub_with_model(
         capacity: AtomicUsize::new(200_000),
         cli: AtomicBool::new(false),
         admission_error: Mutex::new(String::new()),
+        chat_creations: Mutex::new(Vec::new()),
     });
     let captured_end = end_state.clone();
     let server = HttpServer::new(move || {
@@ -369,6 +394,7 @@ fn start_memu_stub_with_model(
         let profile_state = captured_end.clone();
         App::new()
             .app_data(captured_end.clone())
+            .route("/integration/atomic/memories/from-chat", web::post().to(memu_chat_memory_create))
             .route("/owner", web::get().to(memu_owner))
             .route("/souls", web::get().to(memu_souls))
             .route(
@@ -737,6 +763,7 @@ async fn test_integrated_human_create_uses_exact_memu_scope() {
     let (memu_url, memu_handle, memu_state) = start_memu_create_stub();
     let ctx = TestCtx::new_with_memu(Some(memu_url)).await;
     let app = actix_test::init_service(test_app(&ctx)).await;
+    let mut events = ctx.state.event_tx.subscribe();
 
     let req = actix_test::TestRequest::post()
         .uri("/api/atoms")
@@ -749,6 +776,10 @@ async fn test_integrated_human_create_uses_exact_memu_scope() {
     assert_eq!(response.status(), 201);
     let atom: Value = actix_test::read_body_json(response).await;
     assert_eq!(atom["id"], "memory:human-created");
+    assert!(atom["approved_at"].is_string());
+    let event = events.try_recv().unwrap();
+    assert_eq!(event.owner(), Some(("TestOwner", "TestSoul")));
+    assert!(matches!(event, atomic_server::state::ServerEvent::MemuMemoryCreated { atom: created, .. } if created == atom));
     assert_eq!(atom["content"], "  A human-authored memory.  ");
     assert_eq!(
         memu_state.creations.lock().unwrap().as_slice(),
@@ -767,6 +798,7 @@ async fn test_integrated_human_create_uses_exact_memu_scope() {
         .to_request();
     assert_eq!(actix_test::call_service(&app, req).await.status(), 400);
     assert_eq!(memu_state.creations.lock().unwrap().len(), 1);
+    assert!(events.try_recv().is_err());
 
     memu_handle.stop(true).await;
 }
@@ -1690,7 +1722,7 @@ async fn test_automatic_close_out_revalidates_profile_after_the_admitted_reply_f
 }
 
 #[actix_web::test]
-async fn test_memu_backed_chat_offers_edit_but_not_create() {
+async fn test_memu_backed_chat_offers_memory_write_tools() {
     let (model_url, model_handle) = start_fake_model_with_memu_write_tools();
     let (memu_url, memu_handle, _) = start_memu_stub_with_model(model_url);
     let ctx = TestCtx::new_with_memu(Some(memu_url)).await;
@@ -1845,18 +1877,26 @@ async fn test_integrated_chat_and_end_finish_after_waiting_handlers_are_dropped(
 }
 
 #[actix_web::test]
-async fn test_memu_chat_returns_tool_result_without_executing_unavailable_create() {
+async fn test_memu_api_chat_creates_typed_memory_in_trusted_scope() {
+    let content = "We watched the fictional observatory open.";
     let tool_calls = json!([{
         "index": 0,
         "id": "call-create",
         "type": "function",
         "function": {
             "name": "create_atom",
-            "arguments": "{\"content\":\"# Must not exist\"}"
+            "arguments": json!({
+                "content": content,
+                "memory_type": "episode",
+                "source_role": "user",
+                "day": "2026-07-03",
+                "user_id": "WrongOwner",
+                "soul_id": "WrongSoul"
+            }).to_string()
         }
     }]);
-    let (model_url, model_handle, _) = start_tool_model(0, tool_calls, None);
-    let (memu_url, memu_handle, _) = start_memu_stub_with_model(model_url);
+    let (model_url, model_handle, model) = start_tool_model(0, tool_calls, None);
+    let (memu_url, memu_handle, memu) = start_memu_stub_with_model(model_url);
     let ctx = TestCtx::new_with_memu(Some(memu_url)).await;
     let app = actix_test::init_service(test_app(&ctx)).await;
 
@@ -1869,24 +1909,59 @@ async fn test_memu_chat_returns_tool_result_without_executing_unavailable_create
         .to_request();
     let created: Value = actix_test::call_and_read_body_json(&app, req).await;
     let conversation_id = created["id"].as_str().unwrap();
+    let mut events = ctx.state.event_tx.subscribe();
 
     let req = actix_test::TestRequest::post()
         .uri(&format!("/api/conversations/{conversation_id}/messages"))
         .insert_header(ctx.auth_header())
         .insert_header(("X-OpenAlma-User", "TestOwner"))
         .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-        .set_json(json!({"content": "create a note"}))
+        .set_json(json!({"content": "Save the observatory episode"}))
         .to_request();
     let response: Value = actix_test::call_and_read_body_json(&app, req).await;
 
     assert_eq!(local_atom_count(&ctx).await, 0);
+    assert_eq!(memu.chat_creations.lock().unwrap().as_slice(), &[json!({
+        "user_id": "TestOwner", "soul_id": "TestSoul", "text": content,
+        "memory_type": "episode", "source_role": "user", "day": "2026-07-03"
+    })]);
     assert_eq!(response["tool_calls"][0]["tool_name"], "create_atom");
-    assert!(
-        response["tool_calls"][0]["tool_output"]
-            .as_str()
-            .unwrap()
-            .contains("Tool unavailable in this session")
-    );
+    assert_eq!(response["tool_calls"][0]["status"], "complete");
+    let output = response["tool_calls"][0]["tool_output"].as_str().unwrap();
+    assert!(output.contains("memory:chat-created"));
+    assert!(output.contains("[M42]"));
+    {
+        let requests = model.requests.lock().unwrap();
+        let create = &requests[0]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["function"]["name"] == "create_atom").unwrap()["function"]["parameters"];
+        let required = create["required"].as_array().unwrap();
+        assert_eq!(required.len(), 2);
+        assert!(required.contains(&json!("content")));
+        assert!(required.contains(&json!("memory_type")));
+        assert_eq!(create["properties"]["memory_type"]["enum"],
+            json!(["profile", "behavior", "social", "knowledge", "episode"]));
+        for field in ["content", "source_role", "day"] {
+            assert_eq!(create["properties"][field]["type"], "string");
+        }
+        assert!(requests[1]["messages"].as_array().unwrap().iter().any(|message|
+            message["role"] == "tool" && message["tool_call_id"] == "call-create"
+                && message["content"] == output));
+    }
+    use atomic_server::state::ServerEvent;
+    let (atom, user_id, soul_id) = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let ServerEvent::MemuMemoryCreated { atom, user_id, soul_id } = events.recv().await.unwrap() {
+                break (atom, user_id, soul_id);
+            }
+        }
+    }).await.unwrap();
+    assert_eq!((user_id.as_str(), soul_id.as_str()), ("TestOwner", "TestSoul"));
+    assert_eq!(atom["id"], "memory:chat-created");
+    assert_eq!(atom["memory_ref"], 42);
+    assert_eq!(atom["source"], "episode");
+    assert_eq!(atom["published_at"], "2026-07-03T00:00:00Z");
+    assert_eq!(atom["approved_at"], Value::Null);
+    assert_eq!(atom["content"], content);
     memu_handle.stop(true).await;
     model_handle.stop(true).await;
 }

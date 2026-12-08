@@ -162,7 +162,7 @@ fn updated_atom_response_with_membership(
     HttpResponse::Ok().json(atom)
 }
 
-fn broadcast_commit(state: &AppState, scope: &memu_proxy::MemuScope, change: MemuCommittedChange) {
+pub(super) fn broadcast_commit(state: &AppState, scope: &memu_proxy::MemuScope, change: MemuCommittedChange) {
     if let Some(event) = ServerEvent::from_memu_commit(change, scope.user_id.clone(), scope.soul_id.clone()) {
         let _ = state.event_tx.send(event);
     }

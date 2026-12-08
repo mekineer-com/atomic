@@ -13,7 +13,7 @@ vi.mock('../lib/cache/idb', () => ({
 }));
 vi.mock('../lib/transport', () => ({ getTransport: () => ({ invoke }) }));
 
-import { useAtomsStore } from './atoms';
+import { useAtomsStore, type AtomWithTags } from './atoms';
 import { useDatabasesStore } from './databases';
 import { useTagsStore } from './tags';
 import { useUIStore } from './ui';
@@ -59,5 +59,27 @@ describe('integrated cache isolation', () => {
 
     expect(readCache).not.toHaveBeenCalled();
     expect(writeCache).not.toHaveBeenCalled();
+  });
+
+  it('does not lose a committed episode to an older filtered list snapshot', async () => {
+    sessionStorage.setItem('openalma.user', 'TestOwner');
+    sessionStorage.setItem('openalma.soul', 'TestSoul');
+    useUIStore.setState({ knowledgeSource: 'memories' });
+    const atom = {
+      id: 'memory:kite', source: 'episode', approved_at: null, published_at: '2026-12-06',
+      updated_at: '2026-12-08T10:00:00Z', tags: [{ id: 'category:observatory' }],
+    } as AtomWithTags;
+    let finish!: (value: unknown) => void;
+    invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({ atoms: [atom], total_count: 1 });
+    const loading = useAtomsStore.getState().fetchAtomsByTag('category:observatory');
+    useAtomsStore.getState().applyMemoryCreation({ ...atom, id: 'memory:unfiled', tags: [] });
+    expect(useAtomsStore.getState().atoms).toEqual([]);
+    useAtomsStore.getState().applyMemoryCreation(atom);
+    finish({ atoms: [], total_count: 0 });
+    await loading;
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith('list_atoms', expect.objectContaining({ tagId: 'category:observatory' }));
+    expect(useAtomsStore.getState()).toMatchObject({ atoms: [atom], totalCount: 1, currentOffset: 1 });
   });
 });

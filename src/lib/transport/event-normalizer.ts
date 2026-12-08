@@ -34,6 +34,10 @@ export function normalizeServerEvent(data: Record<string, unknown>): NormalizedE
       return { event: 'chat-state-changed', payload: data };
     case 'AtomCreated':
       return { event: 'atom-created', payload: data.atom };
+    case 'MemuMemoryCreated':
+      return { event: 'memu-memory-created', payload: {
+        atom: data.atom, user_id: data.user_id, soul_id: data.soul_id,
+      } };
     case 'AtomUpdated':
     case 'MemuMemoryEdited':
       return { event: 'atom-updated', payload: data.atom };

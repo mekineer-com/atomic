@@ -244,7 +244,16 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ),
     ];
     if memu_backed {
-        tools.retain(|tool| tool.name != "create_atom");
+        let create = tools.iter_mut().find(|tool| tool.name == "create_atom").unwrap();
+        create.description = "Create one memory when the user asks. It is saved immediately for review. Use the returned [M#] to cite it and the atom_id to file it.".into();
+        create.parameters = json!({"type":"object", "properties":{
+            "content":{"type":"string","description":"The memory in your own words"},
+            "memory_type":{"type":"string","enum":["profile","behavior","social","knowledge","episode"],
+                "description":"Profile: what someone says about themselves. Behavior: how a being acts; observed, not stated. Social: dynamics between beings. Knowledge: a world fact. Episode: a mini-story."},
+            "source_role":{"type":"string","enum":["soul","user","peer","entity","environment"],
+                "description":"Source, not who entered it. Peer is another participant; entity is a being not present. Omit if unknown."},
+            "day":{"type":"string","description":"For an episode, the day it happened (YYYY-MM-DD), if known."}
+        }, "required":["content","memory_type"], "additionalProperties":false});
         let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
         edit.description.push_str(" Read the record with get_atom before editing and copy its updated_at for a memory or summaries_revision for a dossier. If the record changed, read it again and reconsider the edit.");
         edit.parameters["properties"]["updated_at"] =
@@ -1163,12 +1172,30 @@ async fn send_memory_mutation(
 
 #[derive(Debug, Clone, Serialize)]
 pub enum MemuCommittedChange {
+    Created { node: serde_json::Value },
     Updated {
         node: serde_json::Value,
         previous_summary: Option<String>,
         memory_id: Option<String>,
     },
     Deleted { id: String, by_agent: bool },
+}
+
+async fn create_chat_memory(
+    args: &serde_json::Value, config: &MemuToolConfig,
+) -> Result<serde_json::Value, EditAtomError> {
+    let content = args["content"].as_str().filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Memory content is required".to_string())?;
+    let memory_type = args["memory_type"].as_str().ok_or_else(|| "memory_type is required".to_string())?;
+    let mut body = json!({"user_id":config.user_id, "soul_id":config.soul_id, "text":content, "memory_type":memory_type});
+    for key in ["source_role", "day"] {
+        if let Some(value) = args.get(key) { body[key] = value.clone(); }
+    }
+    let url = memu_tool_url(config, &["integration", "atomic", "memories", "from-chat"])?;
+    let request = reqwest::Client::new().post(url).timeout(Duration::from_secs(30)).json(&body);
+    let response = send_memory_mutation(request, "create_atom").await?;
+    // A successful write is not safe to repeat even if its receipt is missing.
+    Ok(response.json().await.unwrap_or(serde_json::Value::Null))
 }
 
 async fn execute_file_memory(
@@ -2349,7 +2376,8 @@ impl ChatToolSession {
                 return Err("This tool call ID already identifies a different request".to_string());
             }
         }
-        if matches!(tool_name, "edit_atom" | "delete_memory" | "file_memory") {
+        if matches!(tool_name, "edit_atom" | "delete_memory" | "file_memory")
+            || (tool_name == "create_atom" && self.memu_tool_config.is_some()) {
             if let Some(index) = self.tool_calls_record[..self.restored_call_count]
                 .iter()
                 .position(|record| {
@@ -2559,6 +2587,30 @@ impl ChatToolSession {
                     }
                     Ok(None) => ("No current page context was provided.".to_string(), 0, true),
                     Err(e) => (format!("Error: {}", e), 0, true),
+                }
+            }
+            "create_atom" if self.memu_tool_config.is_some() => {
+                let config = self.memu_tool_config.as_ref().expect("integrated tool");
+                match create_chat_memory(&tool_args, config).await {
+                    Ok(node) => match (node["id"].as_str(), node["memory_ref"].as_i64()) {
+                        (Some(id), Some(reference)) if id.starts_with("memory:") => {
+                            let scope = (config.user_id.clone(), config.soul_id.clone());
+                            let index = self.add_citation(id.to_string(), None,
+                                node["summary"].as_str().unwrap_or_default().chars().take(200).collect(), Some(reference));
+                            let result = json!({"atom_id":id, "citation":citation_marker(index, Some(reference))});
+                            (self.on_event)(ChatEvent::MemuCommitted {
+                                user_id: scope.0, soul_id: scope.1,
+                                change: MemuCommittedChange::Created { node },
+                            });
+                            (result.to_string(), 1, false)
+                        }
+                        _ => ("Memory saved, but its reference is unavailable. Search for it; do not create it again.".into(), 1, false),
+                    },
+                    Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
+                    Err(EditAtomError::OutcomeUnknown(error)) => {
+                        outcome_unknown = true;
+                        (format!("Creation outcome unknown: {error}. Search for the memory before creating it again."), 0, true)
+                    }
                 }
             }
             "create_atom" => {
@@ -5638,13 +5690,12 @@ mod tests {
             .unwrap();
         assert!(result.content.starts_with("[8]"));
         assert!(result.content.contains("[M2] (atom_id: memory:two"));
-        assert!(
-            session
-                .execute("native-unavailable", "create_atom", json!({}))
-                .await
-                .unwrap()
-                .is_error
-        );
+        let missing_type = session
+            .execute("native-missing-type", "create_atom", json!({"content": "Fictional memory"}))
+            .await
+            .unwrap();
+        assert!(missing_type.is_error);
+        assert!(missing_type.content.contains("memory_type"));
         let saved = core.get_conversation(cid).await.unwrap().unwrap();
         let saved = saved
             .messages
@@ -6381,42 +6432,88 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_tool_session_keeps_integrated_create_atom_unavailable() {
-        let dir = TempDir::new().expect("create tempdir");
-        let core = AtomicCore::open_or_create(dir.path().join("atomic.db")).expect("open core");
-        let mut session = ChatToolSession::new(
-            core.storage.clone(),
-            "test-conversation".to_string(),
-            Vec::new(),
-            HashMap::new(),
-            Some(MemuToolConfig {
-                base_url: "http://127.0.0.1:1".to_string(),
-                user_id: "TestOwner".to_string(),
-                soul_id: "TestSoul".to_string(),
-            }),
-            None,
-            None,
-            None,
-            Arc::new(|_| {}),
-        );
-        assert!(
-            !session
-                .tools()
-                .iter()
-                .any(|tool| tool.name == "create_atom")
-        );
-        let result = session
-            .execute(
-                "call-refused",
-                "create_atom",
-                json!({"content": "must not be created"}),
-            )
-            .await
-            .expect("dispatch tool");
-        assert!(result.is_error);
-        assert!(result.content.contains("Tool unavailable"));
-        assert!(session.citations.is_empty());
-        assert_eq!(session.tool_calls_record.len(), 1);
+    async fn integrated_create_reuses_saved_success_and_blocks_unknown_outcome_on_resume() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
+
+        for uncertain in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let db_path = dir.path().join("create-replay.db");
+            let core = AtomicCore::open_or_create(&db_path).unwrap();
+            let conversation = core.create_conversation(&[], None, Some(("TestOwner", "TestSoul")))
+                .await.unwrap();
+            let cid = &conversation.conversation.id;
+            let user = core.save_message(cid, "user", "Save the fictional memory").await.unwrap();
+            let server = MockServer::start().await;
+            let scope = MemuToolConfig {
+                base_url: server.uri(),
+                user_id: "TestOwner".into(),
+                soul_id: "TestSoul".into(),
+            };
+            let args = json!({"content": "Observatories can use radio dishes.", "memory_type": "knowledge"});
+            let reply = if uncertain {
+                ResponseTemplate::new(500).set_body_string("Fictional error after write")
+            } else {
+                ResponseTemplate::new(201).set_body_json(json!({
+                    "id": "memory:created", "memory_ref": 42, "summary": args["content"],
+                }))
+            };
+            Mock::given(method("POST")).and(path("/integration/atomic/memories/from-chat"))
+                .and(body_json(json!({
+                    "user_id": "TestOwner", "soul_id": "TestSoul",
+                    "text": args["content"], "memory_type": "knowledge",
+                })))
+                .respond_with(reply).expect(1).mount(&server).await;
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let observe = {
+                let events = Arc::clone(&events);
+                move |event| {
+                    if let ChatEvent::MemuCommitted {
+                        change: MemuCommittedChange::Created { node }, user_id, soul_id,
+                    } = event {
+                        events.lock().unwrap().push((node, user_id, soul_id));
+                    }
+                }
+            };
+            let mut session = core.chat_tool_session(
+                cid, &user.id, HashMap::new(), scope.clone(), None, None, observe.clone(),
+            ).await.unwrap();
+            let first = session.execute("create-first", "create_atom", args.clone()).await;
+            if uncertain {
+                assert!(first.as_ref().err().unwrap().contains("unknown"));
+                let repeat = session.execute("create-again", "create_atom", args.clone()).await;
+                assert!(repeat.err().unwrap().contains("unknown"));
+            }
+            drop(session);
+            drop(core);
+
+            let reopened = AtomicCore::open_or_create(&db_path).unwrap();
+            let resumed = reopened.chat_tool_session(
+                cid, &user.id, HashMap::new(), scope.clone(), None, None, observe,
+            ).await;
+            if uncertain {
+                assert!(resumed.err().unwrap().to_string().contains("unknown"));
+                let saved = reopened.saved_chat_tool_records(cid, &user.id, scope).await.unwrap();
+                assert_eq!(saved.tool_calls.len(), 1);
+                assert!(saved.tool_calls[0].outcome_unknown());
+                assert!(events.lock().unwrap().is_empty());
+            } else {
+                let first = first.unwrap();
+                assert!(!first.is_error);
+                assert!(first.content.contains("memory:created"));
+                assert!(first.content.contains("[M42]"));
+                let mut resumed = resumed.unwrap();
+                let replay = resumed.execute("create-again", "create_atom", args).await.unwrap();
+                assert!(!replay.is_error);
+                assert_eq!(replay.content, first.content);
+                assert_eq!(resumed.finish().tool_calls.len(), 1);
+                let events = events.lock().unwrap();
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].0["id"], "memory:created");
+                assert_eq!((events[0].1.as_str(), events[0].2.as_str()), ("TestOwner", "TestSoul"));
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -6545,7 +6642,6 @@ mod tests {
         assert!(!get_tools(false).iter().any(|tool| tool.name == "file_memory"));
         assert!(get_tools(true).iter().any(|tool| tool.name == "delete_memory"));
         assert!(!get_tools(false).iter().any(|tool| tool.name == "delete_memory"));
-        assert!(!prompt.contains("create_atom"));
         assert!(!prompt.contains("helpful AI assistant"));
     }
 
