@@ -66,6 +66,19 @@ describe('entitySaveCommand', () => {
 });
 
 describe('entity reader ownership and link refresh', () => {
+  it('updates the Entities list count when another sitting removes a linked memory', async () => {
+    let linked = true;
+    transport.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'list_memu_entities') return { entities: [entity('A', linked)] };
+      if (cmd === 'get_memu_entity') return entity('A', linked);
+      throw new Error(cmd);
+    });
+    await act(async () => { root.render(createElement(EntityManager)); });
+    expect(container.querySelector('aside')?.textContent).toContain('1 memories');
+    linked = false;
+    await act(async () => { emitMemory('memu-memory-deleted'); });
+    expect(container.querySelector('aside')?.textContent).toContain('0 memories');
+  });
   it('refreshes deleted links on return, only once and without closing an edit', async () => {
     transport.invoke.mockResolvedValueOnce(entity('A', true)).mockResolvedValue(entity('A'));
     const render = (active: boolean) => act(async () => root.render(createElement(EntityReader, { entityId: 'A', active })));

@@ -1082,6 +1082,7 @@ fn enqueue_agent_pipeline_in_background(
     });
 }
 
+#[derive(Debug)]
 enum EditAtomError {
     Failed(String),
     OutcomeUnknown(String),
@@ -4023,7 +4024,7 @@ mod tests {
             .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
             .and(body_json(json!({"displayed_title":"Field notes","displayed_description":"Observations",
                 "displayed_summary":"Notes","summaries_revision":3})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"category:c1","summaries_revision":4,
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"category:c1","summaries_revision":4,"pending":false,
                 "summary":"Notes","approved_summary":"Notes","description":"Observations","approved_description":"Observations"})))
             .expect(1).mount(&server).await;
         let mut args = json!({"category_id":"category:c1","atom_id":"memory:m1","summaries_revision":2});
@@ -6586,7 +6587,7 @@ mod tests {
                     {"id":"memory:m2","memory_ref":null,"status":"Inactive","cited":false,"summary":"Older text"}
                 ]
             }))).expect(4).mount(&server).await;
-        let saved = json!({"id":"category:c1", "summary":"## unlabeled\nNew prose", "summaries_revision":3});
+        let saved = json!({"id":"category:c1", "summary":"## unlabeled\nNew prose", "summaries_revision":3, "pending":true});
         Mock::given(method("PATCH")).and(path("/category/category:c1"))
             .and(body_json(json!({"summary":"New prose", "displayed_summary":"Owner saved text",
                 "displayed_title":"Field notes", "displayed_description":"Observations",

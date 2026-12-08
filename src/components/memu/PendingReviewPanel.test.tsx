@@ -42,16 +42,52 @@ describe('PendingReviewPanel', () => {
       });
       await act(async () => {
         publish({ ...second, summary: 'Latest second' }, 4);
-        publish(first, 3, false);
+        publish(first, 3);
         publish({ ...second, summary: 'Older second' }, 2);
       });
       expect(onStale).not.toHaveBeenCalled();
-      expect([...container.querySelectorAll('input')].map(input => input.value)).toEqual(['Second']);
-      expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')?.value).toBe('Latest second');
+      expect([...container.querySelectorAll('input')].map(input => input.value)).toEqual(['Local title', 'Second']);
+      expect(container.querySelectorAll<HTMLTextAreaElement>('[aria-label="Proposed summary"]')[1].value).toBe('Latest second');
       await act(async () => {
         [...container.querySelectorAll('button')].find(button => button.textContent === 'Approve')!.click();
       });
       expect(transport.invoke).toHaveBeenLastCalledWith('approve_category', expect.objectContaining({ summaries_revision: 4 }));
+      await act(async () => { publish(first, 5, false); });
+      expect(onStale).toHaveBeenCalledOnce();
+      expect(title.value).toBe('Local title');
+      expect(container.contains(title)).toBe(true);
+      expect(title.readOnly).toBe(true);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
+  it('keeps a dossier draft when external approval races a failed save', async () => {
+    const category = { id: 'category:observatory', summary: 'Moon atlas', members: [], citations: [] };
+    let rejectSave!: (error: string) => void;
+    transport.invoke.mockResolvedValueOnce({ items: [], categories: [category], soul_summaries: [], summaries_revision: 1 })
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject; }));
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const draft = container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Local star atlas');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        [...container.querySelectorAll('button')].find(button => button.textContent === 'Save + approve')!.click();
+      });
+      await act(async () => {
+        transport.listeners.get('memu-reviews-changed')?.({
+          category_id: category.id, summaries_revision: 2, pending: false, category,
+        });
+        rejectSave('summary_snapshot_stale');
+      });
+      expect(container.contains(draft)).toBe(true);
+      expect(draft.value).toBe('Local star atlas');
+      expect(draft.readOnly).toBe(true);
     } finally {
       await act(async () => { root.unmount(); });
     }
@@ -171,6 +207,39 @@ describe('PendingReviewPanel', () => {
       await act(async () => { root.unmount(); });
     }
   });
+  it('requeues a removals read invalidated twice without replacing a draft', async () => {
+    const items = ['draft', 'comet', 'moon', 'star'].map(id => ({ id: `memory:${id}`, summary: id, memory_type: 'knowledge' }));
+    const initial = { items, categories: [], soul_summaries: [], summaries_revision: 1 };
+    let resolveRead!: (value: typeof initial) => void;
+    const obsoleteRead = () => new Promise<typeof initial>(resolve => { resolveRead = resolve; });
+    transport.invoke.mockResolvedValueOnce(initial)
+      .mockImplementationOnce(obsoleteRead).mockImplementationOnce(obsoleteRead)
+      .mockResolvedValueOnce({ ...initial, items: [items[0]], recent_removals: [{ memory_id: 'star', memory_ref: 43 }] });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const remove = (id: string) => transport.listeners.get('memu-memory-deleted')?.({ id, by_agent: true });
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const draft = container.querySelector('textarea')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Fictional draft');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+        remove(items[1].id);
+      });
+      for (const item of items.slice(2)) {
+        await act(async () => { remove(item.id); resolveRead(initial); });
+      }
+      expect(container.textContent).not.toContain('Reviews changed while loading');
+      expect(container.querySelector('details')?.textContent).toContain('[M43]');
+      expect(container.querySelectorAll('textarea')).toHaveLength(1);
+      expect(draft.value).toBe('Fictional draft');
+      expect(draft.readOnly).toBe(false);
+      expect(container.querySelector('details summary')?.textContent).toContain('latest 100');
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('shows the latest agent edit and lists removals without a restore action', async () => {
     transport.invoke.mockResolvedValue({
       items: [{ id: 'memory:m1', summary: 'Kept fact', previous_summary: 'Old wording' }],
@@ -188,6 +257,7 @@ describe('PendingReviewPanel', () => {
       expect(after.value).toBe('Kept fact');
       expect(after.readOnly).toBe(false);
       for (const [field, height] of [[before, 320], [after, 400]] as const) {
+        expect(field.closest('label')?.classList.contains('lg:contents')).toBe(true);
         Object.defineProperty(field, 'scrollHeight', { configurable: true, value: height });
         await act(async () => { field.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); });
         expect(field.style.height).toBe(`${height}px`);
@@ -206,6 +276,7 @@ describe('PendingReviewPanel', () => {
       expect(container.querySelector('details button')).toBeNull();
       expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Previous summary"]')?.value).toBe('Cited [M42]');
       expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')?.value).toBe('Cites [M41]');
+      expect(container.querySelector('[aria-label="Proposed summary"]')?.classList.contains('min-h-[130px]')).toBe(true);
     } finally {
       await act(async () => { root.unmount(); });
     }
@@ -290,7 +361,7 @@ describe('PendingReviewPanel', () => {
     await act(async () => { root.unmount(); });
   });
 
-  it('applies soul-summary events', async () => {
+  it('applies a Soul-summary event after a higher dossier revision', async () => {
     transport.invoke.mockResolvedValue({
       items: [],
       categories: [],
@@ -302,6 +373,10 @@ describe('PendingReviewPanel', () => {
 
     await act(async () => { root.render(<PendingReviewPanel />); });
     await act(async () => {
+      transport.listeners.get('memu-reviews-changed')?.({
+        category_id: 'category:observatory', summaries_revision: 4, pending: true,
+        category: { id: 'category:observatory', summary: 'Moon atlas', members: [], citations: [] },
+      });
       transport.listeners.get('memu-soul-summary-changed')?.({
         id: 'soul-summary:narrative_self',
         kind: 'narrative_self',

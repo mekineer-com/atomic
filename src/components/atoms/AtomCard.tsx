@@ -251,7 +251,7 @@ export const AtomCard = memo(function AtomCard({
     && prev.atom.updated_at === next.atom.updated_at
     && prev.atom.embedding_status === next.atom.embedding_status
     && prev.atom.tagging_status === next.atom.tagging_status
-    && prev.atom.tags.length === next.atom.tags.length
+    && prev.atom.tags === next.atom.tags
     && prev.atom.source === next.atom.source
     && prev.viewMode === next.viewMode
     && prev.matchingChunkContent === next.matchingChunkContent;

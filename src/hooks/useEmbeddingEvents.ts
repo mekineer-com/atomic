@@ -119,8 +119,9 @@ export function useEmbeddingEvents() {
       unsubs.push(transport.subscribe<AtomWithTags>('atom-updated', (payload) => {
         if (!atomMatchesSelectedSource(payload)) return;
         const store = useAtomsStore.getState();
-        // Editing a memU record doesn't create a row in an unloaded page or filtered list.
-        if (!currentIdentity() || !payload.id.startsWith('memory:') || store.atoms.some(row => row.id === payload.id)) {
+        if (currentIdentity() && payload.id.startsWith('memory:')) {
+          store.applyMemoryEdit(payload);
+        } else {
           store.addAtom(payload);
         }
         useCanvasStore.getState().invalidateCanvasData();
@@ -131,8 +132,8 @@ export function useEmbeddingEvents() {
         if (useUIStore.getState().knowledgeSource !== 'memories') return;
         const store = useAtomsStore.getState();
         const atom = dossierAtom(change);
-        if (change.memory_id && store.currentTagFilter?.replace(/^category:/, '') === change.category_id.replace(/^category:/, '')) {
-          void store.fetchAtomsByTag(store.currentTagFilter);
+        if (change.memory_id) {
+          store.applyMemoryMembership(change);
         } else if (atom && store.atoms.some(row => row.id === atom.id
           && (row.summaries_revision ?? 0) <= change.summaries_revision)) {
           store.addAtom(atom);

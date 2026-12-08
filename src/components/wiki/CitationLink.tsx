@@ -8,14 +8,7 @@ export function citationLabel(index: number, memoryRef?: number | null): string 
   return memoryRef == null ? String(index) : `M${memoryRef}`;
 }
 
-/// Inline citation marker. Used across wiki articles, dashboard
-/// briefings, finding reader, and chat — keep styling consistent
-/// here rather than per call site.
-///
-/// Default color is `--color-text-primary` (white in dark theme, near-
-/// black in light) so the marker reads as part of the prose, with the
-/// `[N]` bracketing as the affordance for "this is clickable". Hover
-/// shifts to the accent + underline as the click feedback.
+// Wiki, briefings, findings and chat share the same inline citation style.
 export function CitationLink({ index, memoryRef, onClick }: CitationLinkProps) {
   return (
     <sup>

@@ -142,8 +142,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
   const busyReviews = useRef(new Map<string, boolean>());
   const dirtyReviews = useRef(new Set<string>());
   const summariesRevision = useRef(0);
-  const categorySnapshotRevision = useRef(-1);
-  const categoryRevisions = useRef(new Map<string, number>());
+  const snapshotRevision = useRef(-1);
+  const reviewRevisions = useRef(new Map<string, number>());
   const displayedCategories = useRef(reviews.categories);
   displayedCategories.current = reviews.categories;
   const reviewEvents = useRef(0);
@@ -189,14 +189,17 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         const fetched = await getTransport().invoke<PendingReviews>('list_pending_memu_reviews');
         if (stale.current) return;
         if (eventVersion !== reviewEvents.current || fetched.summaries_revision < summariesRevision.current) {
+          if (deletionsOnly) {
+            setNeedsDeletionRead(true);
+            return;
+          }
           if (!activeRef.current) {
-            if (deletionsOnly) setNeedsDeletionRead(true);
-            else setNeedsFullRead(true);
+            setNeedsFullRead(true);
             return;
           }
           if (attempt === 0) continue;
           setError('Reviews changed while loading. Refresh to try again.');
-          if (!deletionsOnly) setLoadFailed(true);
+          setLoadFailed(true);
           return;
         }
         if (deletionsOnly) {
@@ -215,8 +218,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
           return;
         }
         summariesRevision.current = fetched.summaries_revision;
-        categorySnapshotRevision.current = fetched.summaries_revision;
-        categoryRevisions.current.clear();
+        snapshotRevision.current = fetched.summaries_revision;
+        reviewRevisions.current.clear();
         setReviews(fetched);
         setClusterColors(assignClusterColors(fetched.items));
         break;
@@ -247,18 +250,18 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
   useEffect(() => getTransport().subscribe<DossierChangeEvent>('memu-reviews-changed', (change) => {
     if (stale.current) return;
     const { category, category_id, memory_id, pending, summaries_revision } = change;
-    const lastRevision = categoryRevisions.current.get(category_id) ?? categorySnapshotRevision.current;
+    const reviewKey = `category:${category_id}`;
+    const lastRevision = reviewRevisions.current.get(reviewKey) ?? snapshotRevision.current;
     if (summaries_revision <= lastRevision) return;
     reviewEvents.current += 1;
-    const reviewKey = `category:${category_id}`;
     const dirty = dirtyReviews.current.has(reviewKey);
     const displayed = displayedCategories.current.find(row => row.id === category_id);
     if (category && dirty && !busyReviews.current.has(reviewKey)
-      && displayed && !sameEditableCategory(displayed, category)) {
+      && displayed && (!pending || !sameEditableCategory(displayed, category))) {
       markStale();
       return;
     }
-    if (category) categoryRevisions.current.set(category_id, summaries_revision);
+    if (category) reviewRevisions.current.set(reviewKey, summaries_revision);
     summariesRevision.current = Math.max(summariesRevision.current, summaries_revision);
     if (!category) {
       setNeedsFullRead(true);
@@ -273,8 +276,9 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
       ...current,
       summaries_revision: Math.max(current.summaries_revision, summaries_revision),
       items: current.items.map(item => patchDossierUsage(item, category)),
+      // A dirty row with a save in flight is removed only by a successful response.
       categories: !pending
-        ? current.categories.filter(row => row.id !== category_id)
+        ? current.categories.filter(row => dirty || row.id !== category_id)
         : current.categories.some(row => row.id === category_id)
           ? current.categories.map(row => row.id === category_id ? category : row)
           : [...current.categories, category],
@@ -292,16 +296,19 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
       setNeedsFullRead(true);
       return;
     }
-    if (change.summaries_revision <= summariesRevision.current || !change.kind) return;
+    if (!change.kind) return;
     const reviewKey = `soul:${change.kind}`;
+    const lastRevision = reviewRevisions.current.get(reviewKey) ?? snapshotRevision.current;
+    if (change.summaries_revision <= lastRevision) return;
     if (dirtyReviews.current.has(reviewKey) && !busyReviews.current.has(reviewKey)) {
       markStale();
       return;
     }
-    summariesRevision.current = change.summaries_revision;
+    reviewRevisions.current.set(reviewKey, change.summaries_revision);
+    summariesRevision.current = Math.max(summariesRevision.current, change.summaries_revision);
     setReviews((current) => ({
       ...current,
-      summaries_revision: change.summaries_revision,
+      summaries_revision: Math.max(current.summaries_revision, change.summaries_revision),
       soul_summaries: change.pending === false
         ? current.soul_summaries.filter((row) => row.kind !== change.kind)
         : current.soul_summaries.map((row) => row.kind === change.kind ? { ...row, ...change } : row),
@@ -400,7 +407,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
             <h3 className="font-medium text-[var(--color-text-primary)]">Memories</h3>
             {!!reviews.recent_removals?.length && (
               <details className="rounded border border-[var(--color-border)] p-3 text-sm">
-                <summary>Recently removed by your Soul ({reviews.recent_removals.length})</summary>
+                <summary>Recently removed by your Soul ({reviews.recent_removals.length}; latest 100)</summary>
                 <p className="mt-2 break-words text-[var(--color-text-secondary)]">
                   {reviews.recent_removals.map(({ memory_id, memory_ref }) => memory_ref == null ? memory_id : `[M${memory_ref}]`).join(', ')}
                 </p>

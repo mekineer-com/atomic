@@ -239,6 +239,8 @@ interface AtomsStore {
   batchUpdateAtomStatuses: (updates: Array<{atomId: string, status: string}>) => void;
   updateTaggingStatus: (atomId: string, status: string) => void;
   addAtom: (atom: AtomWithTags) => void;
+  applyMemoryEdit: (atom: AtomWithTags) => void;
+  applyMemoryMembership: (change: DossierChangeEvent) => void;
   search: (query: string) => Promise<void>;
   clearSemanticSearch: () => void;
   setSemanticSearchQuery: (query: string) => void;
@@ -303,6 +305,29 @@ function uniqueAtomsById(atoms: AtomSummary[]): AtomSummary[] {
 function upsertAtomSummary(atoms: AtomSummary[], atom: AtomSummary, opts?: { prepend?: boolean }): AtomSummary[] {
   const filtered = atoms.filter((existing) => existing.id !== atom.id);
   return opts?.prepend ? [atom, ...filtered] : [...filtered, atom];
+}
+
+function memoryMatchesTag(atom: AtomWithTags, tagId: string | null): boolean {
+  return !tagId || atom.tags.some(tag => tag.id.replace(/^category:/, '') === tagId.replace(/^category:/, ''));
+}
+
+function compareMemoryRows(a: AtomSummary, b: AtomSummary): number {
+  if (a.updated_at !== b.updated_at) return a.updated_at > b.updated_at ? -1 : 1;
+  return a.id === b.id ? 0 : a.id > b.id ? -1 : 1;
+}
+
+function updateMemoryPage(state: AtomsStore, atom: AtomWithTags) {
+  const prior = state.atoms.find(row => row.id === atom.id);
+  if (atom.historical || !memoryMatchesTag(atom, state.currentTagFilter)
+    || (prior && atom.updated_at < prior.updated_at)
+    || (!prior && state.nextCursor && (atom.updated_at < state.nextCursor
+      || (atom.updated_at === state.nextCursor && atom.id < (state.nextCursorId ?? ''))))) return state;
+  const atoms = upsertAtomSummary(state.atoms, toSummary(atom)).sort(compareMemoryRows);
+  const lostCursor = state.nextCursorId === atom.id && atom.updated_at !== state.nextCursor;
+  return {
+    atoms, currentOffset: atoms.length, hasMore: atoms.length < state.totalCount,
+    ...(lostCursor && { nextCursor: null, nextCursorId: null }),
+  };
 }
 
 export const useAtomsStore = create<AtomsStore>((set, get) => ({
@@ -435,8 +460,9 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
   },
 
   fetchNextPage: async () => {
-    const { hasMore, isLoadingMore, currentTagFilter, nextCursor, nextCursorId, sourceFilter, sourceValue, sortBy, sortOrder } = get();
+    const { hasMore, isLoadingMore, atoms, currentTagFilter, nextCursor, nextCursorId, sourceFilter, sourceValue, sortBy, sortOrder } = get();
     if (!hasMore || isLoadingMore) return;
+    const identity = useUIStore.getState().knowledgeSource === 'memories' ? currentIdentity() : null;
 
     set({ isLoadingMore: true });
     try {
@@ -456,7 +482,15 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
 
       const result = await getTransport().invoke<PaginatedAtoms>('list_atoms', args);
       set((state) => {
+        if (identity) {
+          const current = currentIdentity();
+          if (current?.userId !== identity.userId || current.soulId !== identity.soulId
+            || useUIStore.getState().knowledgeSource !== 'memories') return state;
+          // A committed mutation can invalidate the page even if its cursor is reused.
+          if (state.atoms !== atoms || state.currentTagFilter !== currentTagFilter) return { isLoadingMore: false };
+        }
         const newAtoms = uniqueAtomsById([...state.atoms, ...result.atoms]);
+        if (identity && !nextCursor) newAtoms.sort(compareMemoryRows);
         return {
           atoms: newAtoms,
           totalCount: result.total_count,
@@ -614,6 +648,46 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
       return {
         atoms: upsertAtomSummary(state.atoms, summary, { prepend: true }),
         totalCount: alreadyExists ? state.totalCount : state.totalCount + 1,
+        ...(atom.id.startsWith('category:') && state.nextCursorId === atom.id
+          && state.nextCursor !== atom.updated_at && { nextCursor: null, nextCursorId: null }),
+      };
+    });
+  },
+
+  applyMemoryEdit: (atom) => {
+    set(state => state.initialLoadComplete ? updateMemoryPage(state, atom) : state);
+  },
+
+  applyMemoryMembership: (change) => {
+    const { category, memory_id: id, summaries_revision } = change;
+    const dossier = dossierAtom(change);
+    if (!id || !dossier || !category?.members) return;
+    const activeIds = new Set(category.members.filter(member => member.status === 'Active').map(member => member.id));
+    const attached = activeIds.has(id);
+    const tag = { id: category.id, name: category.label, created_at: category.created_at, parent_id: null };
+    const updateTag = <T extends AtomSummary>(row: T): T => {
+      if (row.id !== id) return row;
+      const tags = row.tags.filter(existing => existing.id !== tag.id);
+      if (attached) tags.push(tag);
+      return { ...row, tags };
+    };
+    set(state => {
+      const prior = state.atoms.find(row => row.id === category.id);
+      if (prior && (prior.summaries_revision ?? 0) > summaries_revision) return state;
+      const filtered = state.initialLoadComplete && state.currentTagFilter != null
+        && state.currentTagFilter.replace(/^category:/, '') === category.id.replace(/^category:/, '');
+      const atoms = (filtered ? state.atoms.filter(row => !row.id.startsWith('memory:') || activeIds.has(row.id))
+        : state.atoms).map(row => row === prior ? toSummary(dossier) : updateTag(row));
+      if (prior) atoms.sort(compareMemoryRows);
+      // The memU category query contains the dossier itself and its active members.
+      const totalCount = filtered ? activeIds.size + 1 : state.totalCount;
+      const rewind = (filtered && ((attached && !atoms.some(row => row.id === id))
+        || (state.nextCursorId?.startsWith('memory:') && !activeIds.has(state.nextCursorId))))
+        || (state.nextCursorId === category.id && state.nextCursor !== category.updated_at);
+      return {
+        atoms, totalCount, currentOffset: atoms.length, hasMore: atoms.length < totalCount,
+        semanticSearchResults: state.semanticSearchResults?.map(updateTag) ?? null,
+        ...(rewind && { nextCursor: null, nextCursorId: null }),
       };
     });
   },
