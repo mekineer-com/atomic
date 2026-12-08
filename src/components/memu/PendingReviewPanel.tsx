@@ -81,11 +81,11 @@ function collapseComparisons(event: FocusEvent<HTMLElement>) {
   event.currentTarget.querySelectorAll<HTMLTextAreaElement>('[data-summary-comparison]').forEach((field) => { field.style.height = ''; });
 }
 
-function ComparisonField({ label, value, scrollPosition, compact, disabled, onChange }: {
+function ComparisonField({ label, value, scrollPosition, sizeClass, disabled, onChange }: {
   label: string;
   value: string;
   scrollPosition: SummaryScrollPosition;
-  compact?: boolean;
+  sizeClass: string;
   disabled?: boolean;
   onChange?: (text: string) => void;
 }) {
@@ -95,7 +95,7 @@ function ComparisonField({ label, value, scrollPosition, compact, disabled, onCh
     onFocus={(event) => fitSummary(event.currentTarget)}
     onInput={onChange && ((event) => fitSummary(event.currentTarget))}
     onScroll={(event) => { scrollPosition[side] = event.currentTarget.scrollTop; }}
-    className={`${compact ? 'block min-h-28 w-full' : 'min-h-[21rem]'} overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] focus:overflow-y-auto ${onChange ? '' : 'text-[var(--color-text-secondary)]'}`}
+    className={`${sizeClass} overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] focus:overflow-y-auto ${onChange ? '' : 'text-[var(--color-text-secondary)]'}`}
     value={value} onChange={(event) => onChange?.(event.target.value)} />;
 }
 
@@ -446,12 +446,12 @@ function MemoryRow({
         {item.previous_summary !== undefined && (
           <label className="block text-sm lg:contents">
             <span className="lg:row-start-1">Before last edit</span>
-            <ComparisonField compact label="Before last edit" value={item.previous_summary} scrollPosition={scrollPosition} />
+            <ComparisonField sizeClass="block min-h-28 w-full" label="Before last edit" value={item.previous_summary} scrollPosition={scrollPosition} />
           </label>
         )}
         <label className="block text-sm lg:contents">
           {item.previous_summary !== undefined && <span className="lg:row-start-1">After</span>}
-          <ComparisonField compact label={item.previous_summary === undefined ? 'Memory summary' : 'After'} value={summary} scrollPosition={scrollPosition} disabled={disabled || busy} onChange={setSummary} />
+          <ComparisonField sizeClass="block min-h-28 w-full" label={item.previous_summary === undefined ? 'Memory summary' : 'After'} value={summary} scrollPosition={scrollPosition} disabled={disabled || busy} onChange={setSummary} />
         </label>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
@@ -494,6 +494,7 @@ function GeneratedSummaryRow({
   const [description, setDescription] = useState(review.description ?? '');
   const [busy, setBusy] = useState(false);
   const previousUnapproved = kind === 'category' && review.approved_summary == null ? review.previous_summary : null;
+  const sizeClass = kind === 'category' ? 'min-h-[130px]' : 'min-h-[21rem]';
   const edited = summary !== review.summary
     || (kind === 'category' && title !== (review.label ?? ''))
     || (kind === 'category' && description !== (review.description ?? ''));
@@ -560,8 +561,8 @@ function GeneratedSummaryRow({
         </div>
       ) : <div className="mb-2 text-sm font-medium">{review.label ?? review.id}</div>}
       <div className="grid gap-2 md:grid-cols-2">
-        <ComparisonField label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} value={review.approved_summary ?? previousUnapproved ?? ''} scrollPosition={scrollPosition} />
-        <ComparisonField label="Proposed summary" value={summary} scrollPosition={scrollPosition} disabled={disabled} onChange={setSummary} />
+        <ComparisonField sizeClass={sizeClass} label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} value={review.approved_summary ?? previousUnapproved ?? ''} scrollPosition={scrollPosition} />
+        <ComparisonField sizeClass={sizeClass} label="Proposed summary" value={summary} scrollPosition={scrollPosition} disabled={disabled} onChange={setSummary} />
       </div>
       {kind === 'category' && Boolean(review.citations?.length) && (
         <div className="mt-2">
