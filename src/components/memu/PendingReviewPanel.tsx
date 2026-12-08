@@ -444,13 +444,13 @@ function MemoryRow({
       </div>
       <div className={item.previous_summary !== undefined ? 'grid gap-2 lg:grid-cols-2' : ''}>
         {item.previous_summary !== undefined && (
-          <label className="block text-sm">
-            Before last edit
+          <label className="block text-sm lg:contents">
+            <span className="lg:row-start-1">Before last edit</span>
             <ComparisonField compact label="Before last edit" value={item.previous_summary} scrollPosition={scrollPosition} />
           </label>
         )}
-        <label className="block text-sm">
-          {item.previous_summary !== undefined && 'After'}
+        <label className="block text-sm lg:contents">
+          {item.previous_summary !== undefined && <span className="lg:row-start-1">After</span>}
           <ComparisonField compact label={item.previous_summary === undefined ? 'Memory summary' : 'After'} value={summary} scrollPosition={scrollPosition} disabled={disabled || busy} onChange={setSummary} />
         </label>
       </div>
