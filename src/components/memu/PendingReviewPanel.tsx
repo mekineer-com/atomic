@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type FocusEvent } from 'react';
 import { getTransport } from '../../lib/transport';
 import { useCanvasStore } from '../../stores/canvas';
 import type { AtomWithTags, DossierUsage, MemoryCitation } from '../../stores/atoms';
@@ -74,6 +74,29 @@ type SummaryScrollPosition = { approved: number; draft: number };
 function fitSummary(textarea: HTMLTextAreaElement) {
   textarea.style.height = '0';
   textarea.style.height = `${textarea.scrollHeight + textarea.offsetHeight - textarea.clientHeight}px`;
+}
+
+function collapseComparisons(event: FocusEvent<HTMLElement>) {
+  if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+  event.currentTarget.querySelectorAll<HTMLTextAreaElement>('[data-summary-comparison]').forEach((field) => { field.style.height = ''; });
+}
+
+function ComparisonField({ label, value, scrollPosition, compact, disabled, onChange }: {
+  label: string;
+  value: string;
+  scrollPosition: SummaryScrollPosition;
+  compact?: boolean;
+  disabled?: boolean;
+  onChange?: (text: string) => void;
+}) {
+  const side = onChange ? 'draft' : 'approved';
+  return <textarea aria-label={label} data-summary-comparison readOnly={!onChange || disabled}
+    ref={(node) => { if (node) node.scrollTop = scrollPosition[side]; }}
+    onFocus={(event) => fitSummary(event.currentTarget)}
+    onInput={onChange && ((event) => fitSummary(event.currentTarget))}
+    onScroll={(event) => { scrollPosition[side] = event.currentTarget.scrollTop; }}
+    className={`${compact ? 'block min-h-28 w-full' : 'min-h-[21rem]'} overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] focus:overflow-y-auto ${onChange ? '' : 'text-[var(--color-text-secondary)]'}`}
+    value={value} onChange={(event) => onChange?.(event.target.value)} />;
 }
 
 export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
@@ -289,6 +312,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
               <MemoryRow
                 key={item.id}
                 item={item}
+                scrollPosition={scrollPosition(item.id)}
                 accentClass={item.similar_to?.length && clusterColors[item.id] != null ? CLUSTER_COLORS[clusterColors[item.id]] : null}
                 disabled={summariesStale || loading}
                 onStale={markStale}
@@ -356,6 +380,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
 
 function MemoryRow({
   item,
+  scrollPosition,
   accentClass,
   disabled,
   onStale,
@@ -365,6 +390,7 @@ function MemoryRow({
   onError,
 }: {
   item: MemoryReview;
+  scrollPosition: SummaryScrollPosition;
   accentClass: (typeof CLUSTER_COLORS)[number] | null;
   disabled: boolean;
   onStale: () => void;
@@ -400,6 +426,7 @@ function MemoryRow({
 
   return (
     <article
+      onBlur={collapseComparisons}
       className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3"
       style={accentClass ? { borderLeft: `4px solid ${accentClass.bar}` } : undefined}
     >
@@ -419,12 +446,12 @@ function MemoryRow({
         {item.previous_summary !== undefined && (
           <label className="block text-sm">
             Before last edit
-            <textarea readOnly className="block min-h-28 w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm" value={item.previous_summary} />
+            <ComparisonField compact label="Before last edit" value={item.previous_summary} scrollPosition={scrollPosition} />
           </label>
         )}
         <label className="block text-sm">
           {item.previous_summary !== undefined && 'After'}
-          <textarea aria-label={item.previous_summary === undefined ? 'Memory summary' : undefined} readOnly={disabled || busy} className="block min-h-28 w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm" value={summary} onChange={(e) => setSummary(e.target.value)} />
+          <ComparisonField compact label={item.previous_summary === undefined ? 'Memory summary' : 'After'} value={summary} scrollPosition={scrollPosition} disabled={disabled || busy} onChange={setSummary} />
         </label>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
@@ -516,10 +543,7 @@ function GeneratedSummaryRow({
   };
 
   return (
-    <article onBlur={(event) => {
-      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-      event.currentTarget.querySelectorAll<HTMLTextAreaElement>('[data-summary-comparison]').forEach((textarea) => { textarea.style.height = ''; });
-    }} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3">
+    <article onBlur={collapseComparisons} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3">
       {kind === 'category' ? (
         <div className="mb-3 space-y-2">
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
@@ -536,8 +560,8 @@ function GeneratedSummaryRow({
         </div>
       ) : <div className="mb-2 text-sm font-medium">{review.label ?? review.id}</div>}
       <div className="grid gap-2 md:grid-cols-2">
-        <textarea readOnly aria-label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} data-summary-comparison ref={(node) => { if (node) node.scrollTop = scrollPosition.approved; }} onFocus={(event) => fitSummary(event.currentTarget)} onScroll={(event) => { scrollPosition.approved = event.currentTarget.scrollTop; }} className="min-h-[21rem] overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] text-[var(--color-text-secondary)] focus:overflow-y-auto" value={review.approved_summary ?? previousUnapproved ?? ''} />
-        <textarea readOnly={disabled} aria-label="Proposed summary" data-summary-comparison ref={(node) => { if (node) node.scrollTop = scrollPosition.draft; }} onFocus={(event) => fitSummary(event.currentTarget)} onInput={(event) => fitSummary(event.currentTarget)} onScroll={(event) => { scrollPosition.draft = event.currentTarget.scrollTop; }} className="min-h-[21rem] overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] focus:overflow-y-auto" value={summary} onChange={(e) => setSummary(e.target.value)} />
+        <ComparisonField label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} value={review.approved_summary ?? previousUnapproved ?? ''} scrollPosition={scrollPosition} />
+        <ComparisonField label="Proposed summary" value={summary} scrollPosition={scrollPosition} disabled={disabled} onChange={setSummary} />
       </div>
       {kind === 'category' && Boolean(review.citations?.length) && (
         <div className="mt-2">

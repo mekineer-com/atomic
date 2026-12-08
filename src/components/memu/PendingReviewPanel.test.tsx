@@ -39,6 +39,21 @@ describe('PendingReviewPanel', () => {
       expect(before.readOnly).toBe(true);
       expect(after.value).toBe('Kept fact');
       expect(after.readOnly).toBe(false);
+      for (const [field, height] of [[before, 320], [after, 400]] as const) {
+        Object.defineProperty(field, 'scrollHeight', { configurable: true, value: height });
+        await act(async () => { field.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); });
+        expect(field.style.height).toBe(`${height}px`);
+      }
+      Object.defineProperty(after, 'scrollHeight', { value: 480 });
+      await act(async () => { after.dispatchEvent(new Event('input', { bubbles: true })); });
+      expect(after.style.height).toBe('480px');
+      const approve = after.closest('article')!.querySelector('button');
+      await act(async () => { after.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: approve })); });
+      expect(before.style.height).toBe('320px');
+      expect(after.style.height).toBe('480px');
+      await act(async () => { after.dispatchEvent(new FocusEvent('focusout', { bubbles: true })); });
+      expect(before.style.height).toBe('');
+      expect(after.style.height).toBe('');
       expect(container.querySelector('details')?.textContent).toContain('[M42]');
       expect(container.querySelector('details button')).toBeNull();
       expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Previous summary"]')?.value).toBe('Cited [M42]');
