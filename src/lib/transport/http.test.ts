@@ -42,6 +42,16 @@ describe('HttpTransport cancellation', () => {
     await expect(transport.invoke('get_conversation', { conversationId: 'deleted-chat' })).rejects.toBe('unavailable');
   });
 
+  it('treats a missing reconciliation read as absent, not other atom errors', async () => {
+    const fetchMock = vi.fn(async () => new Response('{"error":"memory not found"}', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const transport = new HttpTransport({ baseUrl: 'http://localhost', authToken: 'test' });
+    await expect(transport.invoke('get_atom', { id: 'memory:atlas' })).resolves.toBeNull();
+    await expect(transport.invoke('get_atom', { id: 'note:atlas' })).rejects.toBe('memory not found');
+    fetchMock.mockImplementation(async () => new Response('{"error":"unavailable"}', { status: 503 }));
+    await expect(transport.invoke('get_atom', { id: 'memory:atlas' })).rejects.toBe('unavailable');
+  });
+
   it('passes the caller signal to fetch', async () => {
     vi.stubGlobal('fetch', vi.fn((_url, init: RequestInit) => new Promise((_resolve, reject) => {
       init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));

@@ -235,7 +235,7 @@ interface AtomsStore {
   fetchAtoms: (tagId?: string) => Promise<void>;
   fetchAtomsByTag: (tagId: string) => Promise<void>;
   fetchNextPage: () => Promise<void>;
-  createAtom: (content: string, sourceUrl?: string, tagIds?: string[]) => Promise<AtomWithTags>;
+  createAtom: (content: string, sourceUrl?: string, tagIds?: string[]) => Promise<AtomWithTags | null>;
   updateAtom: (id: string, content: string, sourceUrl?: string, tagIds?: string[]) => Promise<AtomWithTags>;
   updateAtomContentOnly: (id: string, content: string, sourceUrl?: string, tagIds?: string[], options?: { workspace?: boolean }) => Promise<AtomWithTags>;
   processAtomPipeline: (atomId: string, options?: { workspace?: boolean }) => Promise<void>;
@@ -343,8 +343,44 @@ function updateMemoryPage(state: AtomsStore, atom: AtomWithTags) {
   };
 }
 
-let memoryCreationVersion = 0;
+let memoryListVersion = 0;
 let firstPageRequest = 0;
+
+export function invalidateMemoryList(): void {
+  memoryListVersion += 1;
+}
+
+// Memories and Approvals receive the same notification synchronously.
+const creationReads = new WeakMap<MemoryCreatedEvent, Promise<AtomWithTags | null>>();
+
+// Created carries a commit-time snapshot; edits or deletion can reach us first.
+export async function reconcileMemoryCreation(
+  creation: string | MemoryCreatedEvent,
+  stillCurrent: () => boolean,
+  apply: (atom: AtomWithTags) => void,
+  version = () => memoryListVersion,
+): Promise<AtomWithTags | null> {
+  const transport = getTransport();
+  const id = typeof creation === 'string' ? creation : creation.atom.id;
+  const read = () => transport.invoke<AtomWithTags | null>('get_atom', { id }, { workspace: false });
+  let event = typeof creation === 'string' ? null : creation;
+  while (stillCurrent() && transport === getTransport()) {
+    const before = version();
+    let reading = event && creationReads.get(event);
+    if (!reading) {
+      reading = read();
+      if (event) creationReads.set(event, reading);
+    }
+    event = null;
+    const atom = await reading;
+    if (!stillCurrent() || transport !== getTransport()) return null;
+    if (before !== version()) continue;
+    if (!atom || atom.historical) return null;
+    apply(atom);
+    return atom;
+  }
+  return null;
+}
 
 export const useAtomsStore = create<AtomsStore>((set, get) => ({
   atoms: [],
@@ -402,11 +438,11 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
       let result: PaginatedAtoms;
       let version: number;
       do {
-        version = memoryCreationVersion;
+        version = memoryListVersion;
         result = await getTransport().invoke<PaginatedAtoms>('list_atoms', args);
         if (!stillCurrent()) return;
-        // A snapshot started before a creation can omit the row and its count.
-      } while (identity && version !== memoryCreationVersion);
+        // A committed change can invalidate the rows, count, or cursor.
+      } while (identity && version !== memoryListVersion);
       const atoms = uniqueAtomsById(result.atoms);
       set({
         atoms,
@@ -514,21 +550,32 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
   createAtom: async (content: string, sourceUrl?: string, tagIds?: string[]) => {
     const source = useUIStore.getState().knowledgeSource;
     const identity = source === 'memories' ? currentIdentity() : null;
+    const version = memoryListVersion;
     set({ error: null });
     try {
-      const atom = await getTransport().invoke<AtomWithTags>('create_atom', {
+      const transport = getTransport();
+      const atom = await transport.invoke<AtomWithTags>('create_atom', {
         content,
         sourceUrl: sourceUrl || null,
         tagIds: tagIds || [],
       });
-      if (useUIStore.getState().knowledgeSource !== source) return atom;
       if (identity) {
-        const current = currentIdentity();
-        if (current?.userId === identity.userId && current.soulId === identity.soulId) {
-          get().applyMemoryCreation(atom);
+        const stillCurrent = () => {
+          const current = currentIdentity();
+          return getTransport() === transport && useUIStore.getState().knowledgeSource === source
+            && current?.userId === identity.userId && current.soulId === identity.soulId;
+        };
+        if (!stillCurrent()) return null;
+        if (version !== memoryListVersion && !get().atoms.some(row => row.id === atom.id)) {
+          return reconcileMemoryCreation(atom.id, stillCurrent, get().applyMemoryCreation).catch(error => {
+            toast.warning('Memory created, but its current state could not be checked', { description: String(error) });
+            return null;
+          });
         }
+        get().applyMemoryCreation(atom);
         return atom;
       }
+      if (useUIStore.getState().knowledgeSource !== source) return atom;
       const summary = toSummary(atom);
       // Prepend summary to list and bump total count
       set((state) => {
@@ -667,6 +714,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
   },
 
   applyMemoryEdit: (atom) => {
+    invalidateMemoryList();
     set(state => state.initialLoadComplete ? updateMemoryPage(state, atom) : state);
   },
 
@@ -675,7 +723,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
     if (state.atoms.some(row => row.id === atom.id)) return;
     const page = updateMemoryPage(state, atom);
     if (page === state) return;
-    memoryCreationVersion += 1;
+    invalidateMemoryList();
     const totalCount = state.totalCount + 1;
     set({ ...page, totalCount, hasMore: page.atoms.length < totalCount });
   },

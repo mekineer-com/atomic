@@ -27,16 +27,18 @@ describe('PendingReviewPanel', () => {
   it('adds only scoped pending creations, once and with no Before text', async () => {
     sessionStorage.setItem('openalma.user', 'TestOwner');
     sessionStorage.setItem('openalma.soul', 'TestSoul');
-    transport.invoke.mockResolvedValue({
+    const atom = { id: 'memory:kite', approved_at: null, content: 'A kite crossed the observatory.',
+      source: 'episode', tags: [], memory_ref: 42 };
+    transport.invoke.mockImplementation((command: string) => Promise.resolve(command === 'get_atom' ? atom : {
       items: [{ id: 'memory:existing', summary: 'Existing sketch', memory_type: 'knowledge' }],
       categories: [], soul_summaries: [], summaries_revision: 1,
-    });
+    }));
     const container = document.createElement('div');
     const root = createRoot(container);
     const publish = (id: string, approved_at: string | null, soul_id = 'TestSoul') => {
       const event = normalizeServerEvent({
         type: 'MemuMemoryCreated', user_id: 'TestOwner', soul_id,
-        atom: { id, approved_at, content: 'A kite crossed the observatory.', source: 'episode', tags: [], memory_ref: 42 },
+        atom: { ...atom, id, approved_at },
       });
       if (event) transport.listeners.get(event.event)?.(event.payload);
     };
@@ -55,7 +57,8 @@ describe('PendingReviewPanel', () => {
         .toEqual(['Unfinished sketch', 'A kite crossed the observatory.']);
       expect(container.textContent).toContain('episode');
       expect(container.querySelector('[aria-label="Before last edit"]')).toBeNull();
-      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      expect(transport.invoke).toHaveBeenCalledWith('get_atom', { id: atom.id }, { workspace: false });
+      expect(transport.invoke.mock.calls.filter(([command]) => command === 'list_pending_memu_reviews')).toHaveLength(1);
     } finally {
       await act(async () => { root.unmount(); });
       sessionStorage.clear();
@@ -881,4 +884,50 @@ describe('PendingReviewPanel', () => {
     expect(transport.invoke).toHaveBeenCalledTimes(1);
     await act(async () => { root.unmount(); });
   });
+});
+
+it.each(['approval before Created', 'deletion before Created', 'approval during detail', 'Created during read'] as const)('%s keeps Approvals current', async order => {
+  sessionStorage.setItem('openalma.user', 'TestOwner');
+  sessionStorage.setItem('openalma.soul', 'TestSoul');
+  const atom = { id: 'memory:kite', approved_at: null, content: 'A kite crossed the observatory.', source: 'episode', tags: [] };
+  const review = { id: atom.id, summary: atom.content, memory_type: atom.source };
+  const snapshot = (items: unknown[]) => ({ items, categories: [], soul_summaries: [], summaries_revision: 1 });
+  let finish: ((value: unknown) => void) | undefined;
+  const approved = { ...atom, approved_at: '2026-12-08' };
+  transport.invoke.mockImplementation((command: string) => {
+    if (command === 'get_atom') {
+      if (order === 'approval during detail' && !finish) return new Promise(resolve => { finish = resolve; });
+      if (order === 'deletion before Created') return Promise.resolve({ ...atom, historical: true });
+      return Promise.resolve(order.startsWith('approval') ? approved : atom);
+    }
+    if (order !== 'Created during read') return Promise.resolve(snapshot([review]));
+    if (finish) return Promise.resolve(snapshot([review]));
+    return new Promise(resolve => { finish = resolve; });
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<PendingReviewPanel />); });
+    await act(async () => {
+      if (order === 'approval before Created') {
+        transport.listeners.get('atom-updated')?.(approved);
+      } else if (order === 'deletion before Created') {
+        transport.listeners.get('memu-memory-deleted')?.({ id: atom.id });
+      }
+      transport.listeners.get('memu-memory-created')?.({ atom, user_id: 'TestOwner', soul_id: 'TestSoul' });
+      if (order === 'Created during read') finish!(snapshot([]));
+      if (order === 'approval during detail') {
+        transport.listeners.get('atom-updated')?.(approved);
+        finish!(atom);
+      }
+    });
+    expect([...container.querySelectorAll('textarea')].map(row => row.value))
+      .toEqual(order === 'Created during read' ? [atom.content] : []);
+    if (order === 'Created during read') {
+      expect(transport.invoke.mock.calls.filter(([command]) => command === 'list_pending_memu_reviews')).toHaveLength(2);
+    }
+  } finally {
+    await act(async () => { root.unmount(); });
+    sessionStorage.clear();
+  }
 });

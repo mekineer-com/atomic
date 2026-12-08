@@ -1,4 +1,5 @@
 import { act, createElement } from 'react';
+import { toast } from 'sonner';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { useEmbeddingEvents } from './useEmbeddingEvents';
@@ -38,7 +39,11 @@ it.each([true, false])('inserts committed memories once (HTTP first: %s)', async
     if (event) handlers.get(event.event)?.(event.payload as Record<string, unknown>);
   };
   try {
-    invoke.mockResolvedValue({ databases: [] });
+    invoke.mockReset().mockImplementation((command: string, args?: { id?: string }) => Promise.resolve(
+      command === 'create_atom' ? approved : command === 'get_atom'
+        ? args?.id === approved.id ? approved : { ...pending, id: args?.id }
+        : { databases: [] },
+    ));
     useUIStore.setState({ knowledgeSource: 'memories' });
     useAtomsStore.getState().reset();
     useAtomsStore.setState({ initialLoadComplete: true });
@@ -48,19 +53,19 @@ it.each([true, false])('inserts committed memories once (HTTP first: %s)', async
     expect(useCanvasStore.getState().canvasInvalidation).toBe(invalidation);
     expect(useAtomsStore.getState().atoms).toEqual([]);
     useAtomsStore.setState({ currentTagFilter: 'category:observatory' });
-    publish({ ...pending, id: 'memory:unfiled' });
+    await act(async () => publish({ ...pending, id: 'memory:unfiled' }));
     expect(useCanvasStore.getState().canvasInvalidation).toBe(invalidation + 1);
     expect(useAtomsStore.getState().atoms).toEqual([]);
     useAtomsStore.setState({ currentTagFilter: null });
-    invoke.mockResolvedValueOnce(approved);
-    if (!httpFirst) publish(approved);
+    if (!httpFirst) await act(async () => publish(approved));
     await useAtomsStore.getState().createAtom('A fictional star atlas.');
-    if (httpFirst) publish(approved);
-    publish(pending);
-    publish(pending);
+    if (httpFirst) await act(async () => publish(approved));
+    await act(async () => publish(pending));
+    await act(async () => publish(pending));
     expect(useAtomsStore.getState()).toMatchObject({
       atoms: [pending, approved], totalCount: 2, currentOffset: 2, hasMore: false,
     });
+    expect(invoke.mock.calls.filter(([command]) => command === 'get_atom')).toHaveLength(httpFirst ? 2 : 3);
   } finally {
     await act(async () => root.unmount());
     useAtomsStore.setState(previous);
@@ -209,5 +214,74 @@ it.each(['detached', 'reused'])('updates chips and rejects a late membership pag
     useAtomsStore.setState(previous);
     useUIStore.setState({ knowledgeSource: previousSource });
     vi.restoreAllMocks(); vi.unstubAllGlobals();
+  }
+});
+
+it.each(['edit during read', 'delete during read', 'delete before Created', 'delete before HTTP', 'detail fails after HTTP commit'] as const)('%s keeps the Memories list current', async order => {
+  const previous = useAtomsStore.getState();
+  const previousSource = useUIStore.getState().knowledgeSource;
+  const root = createRoot(document.createElement('div'));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  function Subscriber() { useEmbeddingEvents(); return null; }
+  const atom = { id: 'memory:atlas', title: 'Moon atlas', content: 'Old moon atlas', snippet: 'Old moon atlas',
+    updated_at: '2026-12-07', created_at: '2026-12-07', source: 'knowledge', source_url: null, published_at: null,
+    approved_at: null, embedding_status: 'complete' as const, tagging_status: 'skipped' as const, tags: [] };
+  const edited = { ...atom, content: 'New moon atlas', snippet: 'New moon atlas', updated_at: '2026-12-08' };
+  const page = (row?: typeof atom) => ({ atoms: row ? [row] : [], total_count: row ? 1 : 0 });
+  const created = () => handlers.get('memu-memory-created')?.({ atom, user_id: 'TestOwner', soul_id: 'TestSoul' });
+  const deleted = () => handlers.get('memu-memory-deleted')?.({ id: atom.id });
+  let finish!: (value: unknown) => void;
+  const delayed = () => new Promise(resolve => { finish = resolve; });
+  const warning = vi.spyOn(toast, 'warning').mockImplementation(() => 'test-warning');
+  let removed = false;
+  const ownerCreate = order === 'delete before HTTP' || order === 'detail fails after HTTP commit';
+  invoke.mockReset().mockImplementation((command: string, args?: { limit?: number }) => {
+    if (command === 'create_atom') return delayed();
+    if (command === 'get_atom') {
+      if (removed && order === 'detail fails after HTTP commit') return Promise.reject('temporarily unavailable');
+      return Promise.resolve(ownerCreate && !removed ? atom : null);
+    }
+    if (command === 'list_atoms' && args?.limit !== 1) {
+      if (!finish) return delayed();
+      return Promise.resolve(page(order === 'edit during read' ? edited : undefined));
+    }
+    return Promise.resolve(command === 'get_all_pipeline_statuses' ? { databases: [] } : []);
+  });
+  try {
+    useUIStore.setState({ knowledgeSource: 'memories' });
+    useAtomsStore.getState().reset();
+    useAtomsStore.setState({ atoms: order.endsWith('read') ? [atom] : [], totalCount: order.endsWith('read') ? 1 : 0,
+      hasMore: false, initialLoadComplete: true });
+    await act(async () => root.render(createElement(Subscriber)));
+    if (order.endsWith('read')) {
+      const loading = useAtomsStore.getState().fetchAtoms();
+      if (order === 'edit during read') handlers.get('atom-updated')?.(edited);
+      else deleted();
+      finish(page(atom));
+      await loading;
+    } else if (order === 'delete before Created') {
+      removed = true;
+      deleted();
+      await act(async () => created());
+    } else {
+      const creating = useAtomsStore.getState().createAtom('A fictional moon atlas.');
+      await act(async () => created());
+      expect(useAtomsStore.getState().atoms).toHaveLength(1);
+      removed = true;
+      deleted();
+      finish(atom);
+      await expect(creating).resolves.toBeNull();
+      expect(warning).toHaveBeenCalledTimes(order === 'detail fails after HTTP commit' ? 1 : 0);
+      expect(useAtomsStore.getState().error).toBeNull();
+    }
+    expect(useAtomsStore.getState().atoms.map(row => [row.id, row.snippet]))
+      .toEqual(order === 'edit during read' ? [[atom.id, edited.content]] : []);
+    expect(useAtomsStore.getState().totalCount).toBe(order === 'edit during read' ? 1 : 0);
+  } finally {
+    await act(async () => root.unmount());
+    useAtomsStore.setState(previous);
+    useUIStore.setState({ knowledgeSource: previousSource });
+    warning.mockRestore();
+    vi.unstubAllGlobals();
   }
 });

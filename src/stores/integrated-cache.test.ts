@@ -11,9 +11,12 @@ vi.mock('../lib/cache/idb', () => ({
   readCache,
   writeCache,
 }));
-vi.mock('../lib/transport', () => ({ getTransport: () => ({ invoke }) }));
+vi.mock('../lib/transport', () => {
+  const transport = { invoke };
+  return { getTransport: () => transport };
+});
 
-import { useAtomsStore, type AtomWithTags } from './atoms';
+import { reconcileMemoryCreation, useAtomsStore, type AtomWithTags, type MemoryCreatedEvent } from './atoms';
 import { useDatabasesStore } from './databases';
 import { useTagsStore } from './tags';
 import { useUIStore } from './ui';
@@ -59,6 +62,22 @@ describe('integrated cache isolation', () => {
 
     expect(readCache).not.toHaveBeenCalled();
     expect(writeCache).not.toHaveBeenCalled();
+  });
+
+  it('shares the initial detail read between consumers of one creation notification', async () => {
+    const change = { atom: { id: 'memory:kite', approved_at: null }, user_id: 'TestOwner', soul_id: 'TestSoul' } as MemoryCreatedEvent;
+    invoke.mockResolvedValueOnce(change.atom);
+    const memories = vi.fn();
+    const approvals = vi.fn();
+
+    await Promise.all([
+      reconcileMemoryCreation(change, () => true, memories),
+      reconcileMemoryCreation(change, () => true, approvals),
+    ]);
+
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('get_atom', { id: change.atom.id }, { workspace: false });
+    expect(memories).toHaveBeenCalledExactlyOnceWith(change.atom);
+    expect(approvals).toHaveBeenCalledExactlyOnceWith(change.atom);
   });
 
   it('does not lose a committed episode to an older filtered list snapshot', async () => {

@@ -1194,7 +1194,8 @@ function AtomReaderContent({
 
             {/* Dates */}
             <div className="text-xs text-[var(--color-text-tertiary)] space-y-0.5">
-              {atom.published_at && <p>{formatDate(atom.published_at)}</p>}
+              {atom.published_at && <p>{isMemuMemory && atom.source === 'episode'
+                ? atom.published_at.slice(0, 10) : formatDate(atom.published_at)}</p>}
               <p>{formatDate(atom.updated_at)}</p>
             </div>
 

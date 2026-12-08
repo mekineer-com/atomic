@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FocusEvent } from 'react';
 import { getTransport } from '../../lib/transport';
 import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsage, MemoryCitation } from '../../stores/atoms';
-import { matchesMemoryScope, type MemoryCreatedEvent } from '../../stores/atoms';
+import { matchesMemoryScope, reconcileMemoryCreation, type MemoryCreatedEvent } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
 import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
 
@@ -17,6 +17,14 @@ type MemoryReview = {
   similar_to?: string[];
   similarity?: number;
 };
+
+function memoryReview(atom: AtomWithTags): MemoryReview {
+  return {
+    id: atom.id, summary: atom.content, memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
+    category_ids: atom.tags.map(tag => tag.id.slice('category:'.length)),
+    category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
+  };
+}
 
 const CLUSTER_COLORS = [
   { bar: '#f59e0b', badgeBg: 'rgba(245, 158, 11, 0.2)', badgeText: '#fcd34d' },
@@ -316,19 +324,23 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
     }));
   }), [markStale]);
 
-  useEffect(() => getTransport().subscribe<MemoryCreatedEvent>('memu-memory-created', change => {
-    const { atom } = change;
-    if (stale.current || !matchesMemoryScope(change) || atom.approved_at !== null) return;
-    reviewEvents.current += 1;
-    setReviews(current => current.items.some(item => item.id === atom.id) ? current : {
-      ...current,
-      items: [...current.items, {
-        id: atom.id, summary: atom.content, memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
-        category_ids: atom.tags.map(tag => tag.id.slice('category:'.length)),
-        category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
-      }],
+  useEffect(() => {
+    let disposed = false;
+    const unsubscribe = getTransport().subscribe<MemoryCreatedEvent>('memu-memory-created', change => {
+      const stillCurrent = () => !disposed && !stale.current && matchesMemoryScope(change);
+      if (!stillCurrent() || change.atom.approved_at !== null) return;
+      reviewEvents.current += 1;
+      void reconcileMemoryCreation(change, stillCurrent, atom => {
+        if (atom.approved_at !== null) return;
+        setReviews(current => current.items.some(item => item.id === atom.id) ? current : {
+          ...current, items: [...current.items, memoryReview(atom)],
+        });
+      }, () => reviewEvents.current).catch(err => {
+        if (stillCurrent()) setError(String(err));
+      });
     });
-  }), []);
+    return () => { disposed = true; unsubscribe(); };
+  }, []);
 
   useEffect(() => getTransport().subscribe<AtomWithTags & { previous_summary?: string }>('atom-updated', (atom) => {
     if (stale.current || !atom.id.startsWith('memory:')) return;
@@ -347,10 +359,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
       if (busy && atom.previous_summary === undefined) return { ...current, categories };
       if (atom.approved_at) return { ...current, categories, items: current.items.filter((item) => item.id !== id) };
       const edited = atom.previous_summary === undefined ? null : {
-        id, summary: atom.content, previous_summary: atom.previous_summary,
-        memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
-        category_ids: atom.tags.map(tag => tag.id.slice('category:'.length)),
-        category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
+        ...memoryReview(atom), previous_summary: atom.previous_summary,
       };
       if (edited && !current.items.some(item => item.id === id)) {
         return { ...current, categories, items: [...current.items, edited] };
@@ -387,6 +396,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
   // consistent visuals beat live-updating cluster membership mid-review.
   const removeMemory = (actedOn: MemoryReview) => {
     if (stale.current) return;
+    reviewEvents.current += 1;
     setReviews((r) => ({ ...r, items: r.items.filter(item => item.id !== actedOn.id
       || item.summary !== actedOn.summary || item.previous_summary !== actedOn.previous_summary) }));
   };

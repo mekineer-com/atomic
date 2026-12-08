@@ -117,7 +117,7 @@ export function TutorialStep({ state, dispatch }: TutorialStepProps) {
     dispatch({ type: 'SET_TUTORIAL_CREATING', value: true });
     try {
       const atom = await createAtom(TUTORIAL_CONTENT);
-      dispatch({ type: 'SET_TUTORIAL_ATOM_ID', id: atom.id });
+      if (atom) dispatch({ type: 'SET_TUTORIAL_ATOM_ID', id: atom.id });
     } catch (e) {
       console.error('Failed to create tutorial atom:', e);
     } finally {

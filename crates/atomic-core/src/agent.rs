@@ -251,7 +251,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         let create = tools.iter_mut().find(|tool| tool.name == "create_atom").unwrap();
         create.description = "Tool to create a new memory. It is saved immediately for review. Use the returned [M#] to cite it or work with it.".into();
         create.parameters = json!({"type":"object", "properties":{
-            "content":{"type":"string","description":"The memory in your own words"},
+            "content":{"type":"string","description":"The memory in your own words, first person for yourself."},
             "memory_type":{"type":"string","enum":["profile","behavior","social","knowledge","episode"],
                 "description":"Profile: what someone says about themselves. Behavior: how a being acts; observed, not stated. Social: dynamics between beings. Knowledge: a world fact. Episode: a mini-story."},
             "source_role":{"type":"string","enum":["soul","user","peer","entity","environment"],
@@ -437,7 +437,7 @@ pub struct CanvasClusterSummary {
     pub atom_count: i32,
 }
 
-fn get_canvas_tools() -> Vec<ToolDefinition> {
+fn get_canvas_tools(memu_backed: bool) -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
             "zoom_to_cluster",
@@ -461,7 +461,11 @@ fn get_canvas_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "atom_id": {
                         "type": "string",
-                        "description": "The ID of the atom to focus on"
+                        "description": if memu_backed {
+                            "For a memory, use its [M#], e.g. [M42]. Otherwise use the atom ID."
+                        } else {
+                            "The ID of the atom to focus on"
+                        }
                     }
                 },
                 "required": ["atom_id"]
@@ -573,16 +577,21 @@ impl MemuNode {
 
 fn is_memu_id(atom_id: &str) -> bool {
     atom_id.starts_with("memory:")
-        || chat_memory_marker(atom_id).is_some()
+        || chat_memory_ref(atom_id).is_some()
         || atom_id.starts_with("category:")
         || atom_id.starts_with("entity:")
 }
 
-fn chat_memory_marker(id: &str) -> Option<&str> {
-    let marker = id.strip_prefix('[')?.strip_suffix(']')?;
+fn chat_memory_ref(id: &str) -> Option<i64> {
+    parse_memory_ref(id.strip_prefix('[')?.strip_suffix(']')?)
+}
+
+fn parse_memory_ref(marker: &str) -> Option<i64> {
     let digits = marker.strip_prefix('M')?;
-    (!digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits.parse::<i64>().is_ok()).then_some(marker)
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn slice_text(content: &str, offset: usize, limit: usize) -> String {
@@ -765,8 +774,15 @@ async fn fetch_memu_node(
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("memU client failed: {e}"))?;
-    let marker = chat_memory_marker(atom_id);
-    let lookup = marker.map(|m| format!("memory-ref:{m}"));
+    let reference = if let Some(raw) = atom_id.strip_prefix("memory-ref:") {
+        let Some(reference) = parse_memory_ref(raw) else {
+            return Ok(None);
+        };
+        Some(reference)
+    } else {
+        chat_memory_ref(atom_id)
+    };
+    let lookup = reference.map(|number| format!("memory-ref:M{number}"));
     let response = client
         .get(memu_tool_url(config, &["memory", lookup.as_deref().unwrap_or(atom_id)])?)
         .query(&[
@@ -787,10 +803,10 @@ async fn fetch_memu_node(
         .json::<MemuNode>()
         .await
         .map(|node| {
-            let matches = if marker.is_some() {
-                node.id.starts_with("memory:") && node.display_id() == atom_id
+            let matches = if let Some(reference) = reference {
+                node.id.starts_with("memory:") && node.memory_ref == Some(reference)
             } else {
-                node.id == atom_id || atom_id.starts_with("memory-ref:")
+                node.id == atom_id
             };
             matches.then_some(node)
         })
@@ -799,7 +815,7 @@ async fn fetch_memu_node(
 
 // Filing and canvas focus need only the canonical ID; older calls already have it.
 async fn resolve_tool_atom_id(config: Option<&MemuToolConfig>, id: &str) -> Result<String, String> {
-    if let Some(config) = config.filter(|_| chat_memory_marker(id).is_some()) {
+    if let Some(config) = config.filter(|_| chat_memory_ref(id).is_some()) {
         return fetch_memu_node(config, id).await?.map(|node| node.id)
             .ok_or_else(|| format!("Memory {id} not found"));
     }
@@ -1168,7 +1184,7 @@ async fn execute_delete_memory(
     config: Option<&MemuToolConfig>,
 ) -> Result<String, EditAtomError> {
     let config = config.ok_or_else(|| "Memory deletion requires an OpenAlma sitting".to_string())?;
-    if !atom_id.starts_with("memory:") && chat_memory_marker(atom_id).is_none() {
+    if !atom_id.starts_with("memory:") && chat_memory_ref(atom_id).is_none() {
         return Err("Only a memory can be deleted; use its [M#].".to_string().into());
     }
     let node = fetch_memu_node(config, atom_id).await?
@@ -1769,6 +1785,15 @@ pub enum ApiChatInput<'a> {
     Recap { id: &'a str, instruction: &'a str },
 }
 
+fn saved_created_marker(call: &ChatToolCall) -> Option<&str> {
+    if call.tool_name != "create_atom" || call.status != "complete" || call.outcome_unknown() {
+        return None;
+    }
+    let marker = call.tool_output.as_ref()?.as_str()?.strip_prefix("Created ")?;
+    chat_memory_ref(marker)?;
+    Some(marker)
+}
+
 fn recap_messages(
     conversation: &crate::ConversationWithMessages,
     control_id: &str,
@@ -1815,6 +1840,8 @@ fn recap_messages(
                         .take(240)
                         .collect::<String>()
                 )
+            } else if let Some(marker) = saved_created_marker(call) {
+                json!(format!("Created {marker}"))
             } else if call.tool_name == "edit_atom" {
                 let result =
                     text.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
@@ -2202,7 +2229,7 @@ impl ChatToolSession {
             tools.extend(get_page_context_tools());
         }
         if canvas_context.is_some() {
-            tools.extend(get_canvas_tools());
+            tools.extend(get_canvas_tools(memu_tool_config.is_some()));
         }
         Self {
             storage,
@@ -4205,7 +4232,7 @@ mod tests {
         let cid = "fictional-memory-ref-conversation";
         let server = MockServer::start().await;
         scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
-            .expect(4).mount(&server).await;
+            .expect(5).mount(&server).await;
         Mock::given(method("GET")).and(path(format!("/memory/{M42_ID}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot())).expect(1).mount(&server).await;
         let mut saved = m42_snapshot();
@@ -4240,6 +4267,9 @@ mod tests {
         assert!(read.content.contains("[M42]") && !read.content.contains(M42_ID));
         assert!(session.citations.iter().any(|citation|
             citation.atom_id == M42_ID && citation.memory_ref == Some(42)));
+        let legacy = session.execute("legacy-m42", "get_atom", json!({"atom_id":"memory-ref:M42"})).await.unwrap();
+        assert!(!legacy.is_error, "{}", legacy.content);
+        assert_eq!(legacy.content, read.content);
         let page = session.execute("page", "get_current_page_context", json!({})).await.unwrap();
         let context: serde_json::Value = serde_json::from_str(&page.content).unwrap();
         assert_eq!(context["visible_atom"]["id"], "[M42]");
@@ -4313,6 +4343,30 @@ mod tests {
                 request.method.as_str() == "GET" && (marker == "[M42]" || request.url.path() == "/memory/category:c1")),
                 "{case}: an invalid or historical target reached a write or an unexpected lookup");
             assert_eq!(events.lock().unwrap().len(), 3, "{case}: unexpected event");
+            server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_memory_ref_rejects_invalid_inputs_and_mismatched_receipts() {
+        use wiremock::{MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let config = MemuToolConfig {
+            base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into(),
+        };
+        for id in ["memory-ref:M0", "memory-ref:M042", "memory-ref:M42x", "memory-ref:M9223372036854775808"] {
+            assert!(fetch_memu_node(&config, id).await.unwrap().is_none(), "{id}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        for (field, value) in [("memory_ref", json!(43)), ("memory_ref", json!(null)), ("id", json!("category:c1"))] {
+            server.reset().await;
+            let mut node = m42_snapshot();
+            node[field] = value;
+            scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(node))
+                .expect(1).mount(&server).await;
+            assert!(fetch_memu_node(&config, "memory-ref:M42").await.unwrap().is_none(), "{field}");
             server.verify().await;
         }
     }
@@ -6628,10 +6682,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn integrated_create_reuses_saved_success_and_blocks_unknown_outcome_on_resume() {
+    async fn integrated_create_distinguishes_saved_success_conflict_and_unknown_on_resume() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
 
-        for uncertain in [false, true] {
+        for status in [201, 204, 409, 500] {
             let dir = TempDir::new().unwrap();
             let db_path = dir.path().join("create-replay.db");
             let core = AtomicCore::open_or_create(&db_path).unwrap();
@@ -6646,12 +6700,13 @@ mod tests {
                 soul_id: "TestSoul".into(),
             };
             let args = json!({"content": "Observatories can use radio dishes.", "memory_type": "knowledge"});
-            let reply = if uncertain {
-                ResponseTemplate::new(500).set_body_string("Fictional error after write")
-            } else {
-                ResponseTemplate::new(201).set_body_json(json!({
+            let reply = match status {
+                201 => ResponseTemplate::new(201).set_body_json(json!({
                     "id": "memory:created", "memory_ref": 42, "summary": args["content"],
-                }))
+                })),
+                204 => ResponseTemplate::new(204),
+                409 => ResponseTemplate::new(409).set_body_string("Memory work is in progress; try again shortly."),
+                _ => ResponseTemplate::new(500).set_body_string("Fictional error after write"),
             };
             Mock::given(method("POST")).and(path("/integration/atomic/memories/from-chat"))
                 .and(body_json(json!({
@@ -6675,7 +6730,7 @@ mod tests {
                 cid, &user.id, HashMap::new(), scope.clone(), None, None, observe.clone(),
             ).await.unwrap();
             let first = session.execute("create-first", "create_atom", args.clone()).await;
-            if uncertain {
+            if status == 500 {
                 assert!(first.as_ref().err().unwrap().contains("unknown"));
                 let repeat = session.execute("create-again", "create_atom", args.clone()).await;
                 assert!(repeat.err().unwrap().contains("unknown"));
@@ -6687,25 +6742,55 @@ mod tests {
             let resumed = reopened.chat_tool_session(
                 cid, &user.id, HashMap::new(), scope.clone(), None, None, observe,
             ).await;
-            if uncertain {
+            let saved = reopened.saved_chat_tool_records(cid, &user.id, scope).await.unwrap();
+            assert_eq!(saved.tool_calls.len(), 1);
+            if status == 500 {
                 assert!(resumed.err().unwrap().to_string().contains("unknown"));
-                let saved = reopened.saved_chat_tool_records(cid, &user.id, scope).await.unwrap();
-                assert_eq!(saved.tool_calls.len(), 1);
                 assert!(saved.tool_calls[0].outcome_unknown());
-                assert!(events.lock().unwrap().is_empty());
+            } else if status == 409 {
+                let first = first.unwrap();
+                assert!(first.is_error && first.content.contains("409"));
+                assert_eq!(saved.tool_calls[0].status, "failed");
+                assert!(!saved.tool_calls[0].outcome_unknown());
+                let mut resumed = resumed.unwrap();
+                assert!(resumed.execute("create-first", "create_atom", args.clone()).await.is_err());
             } else {
                 let first = first.unwrap();
                 assert!(!first.is_error);
-                assert_eq!(first.content, "Created [M42]");
+                if status == 201 {
+                    assert_eq!(first.content, "Created [M42]");
+                } else {
+                    assert!(first.content.contains("reference is unavailable"));
+                }
                 let mut resumed = resumed.unwrap();
-                let replay = resumed.execute("create-again", "create_atom", args).await.unwrap();
+                let replay = resumed.execute("create-again", "create_atom", args.clone()).await.unwrap();
                 assert!(!replay.is_error);
                 assert_eq!(replay.content, first.content);
                 assert_eq!(resumed.finish().tool_calls.len(), 1);
+            }
+            assert_eq!(saved.citations.len(), usize::from(status == 201));
+            if status == 201 {
                 let events = events.lock().unwrap();
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].0["id"], "memory:created");
                 assert_eq!((events[0].1.as_str(), events[0].2.as_str()), ("TestOwner", "TestSoul"));
+            } else {
+                assert!(events.lock().unwrap().is_empty());
+            }
+
+            let conversation = reopened.get_conversation(cid).await.unwrap().unwrap();
+            let recap = recap_messages(&conversation, "close-out", "Fictional recap instruction");
+            let prompt = recap.last().unwrap().content.as_deref().unwrap();
+            assert!(!prompt.contains(args["content"].as_str().unwrap()));
+            let (_, digest) = prompt.rsplit_once('\n').unwrap();
+            let actions: serde_json::Value = serde_json::from_str(digest).unwrap();
+            assert_eq!(actions.as_array().unwrap().len(), 1);
+            let outcome = actions[0]["outcome"].as_str().unwrap();
+            match status {
+                201 => assert_eq!(outcome, "Created [M42]"),
+                204 => assert_eq!(outcome, "completed"),
+                409 => assert!(outcome.contains("409") && !outcome.contains("[M")),
+                _ => assert_eq!(outcome, "unknown"),
             }
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }

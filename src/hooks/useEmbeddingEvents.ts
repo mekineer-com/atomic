@@ -5,7 +5,7 @@ import {
   TRANSPORT_CHANGED_EVENT,
   TRANSPORT_CONNECTION_EVENT,
 } from '../lib/transport';
-import { dossierAtom, matchesMemoryScope, useAtomsStore, type DossierChangeEvent, type MemoryCreatedEvent } from '../stores/atoms';
+import { dossierAtom, invalidateMemoryList, matchesMemoryScope, reconcileMemoryCreation, useAtomsStore, type DossierChangeEvent, type MemoryCreatedEvent } from '../stores/atoms';
 import { useTagsStore } from '../stores/tags';
 import { useUIStore } from '../stores/ui';
 import { useEmbeddingProgressStore } from '../stores/embedding-progress';
@@ -117,8 +117,14 @@ export function useEmbeddingEvents() {
       }));
 
       unsubs.push(transport.subscribe<MemoryCreatedEvent>('memu-memory-created', change => {
-        if (useUIStore.getState().knowledgeSource !== 'memories' || !matchesMemoryScope(change)) return;
-        useAtomsStore.getState().applyMemoryCreation(change.atom);
+        const stillCurrent = () => !disposed && transport === getTransport()
+          && useUIStore.getState().knowledgeSource === 'memories' && matchesMemoryScope(change);
+        if (!stillCurrent()) return;
+        const store = useAtomsStore.getState();
+        if (!store.atoms.some(row => row.id === change.atom.id)) {
+          void reconcileMemoryCreation(change, stillCurrent, store.applyMemoryCreation)
+            .catch(error => console.error('Failed to reconcile memory creation:', error));
+        }
         useCanvasStore.getState().invalidateCanvasData();
       }));
 
@@ -138,6 +144,7 @@ export function useEmbeddingEvents() {
         if (useUIStore.getState().knowledgeSource !== 'memories') return;
         const store = useAtomsStore.getState();
         const atom = dossierAtom(change);
+        if (atom) invalidateMemoryList();
         if (change.memory_id) {
           store.applyMemoryMembership(change);
         } else if (atom && store.atoms.some(row => row.id === atom.id
@@ -150,6 +157,7 @@ export function useEmbeddingEvents() {
 
       unsubs.push(transport.subscribe<{ id: string }>('memu-memory-deleted', ({ id }) => {
         if (useUIStore.getState().knowledgeSource !== 'memories') return;
+        invalidateMemoryList();
         const store = useAtomsStore;
         const prior = store.getState();
         store.setState(state => {

@@ -29,7 +29,7 @@ export function NewMemoryModal({ isOpen, onClose }: NewMemoryModalProps) {
     setSaving(true);
     try {
       const atom = await useAtomsStore.getState().createAtom(content);
-      useUIStore.getState().openReader(atom.id);
+      if (atom) useUIStore.getState().openReader(atom.id);
       setContent('');
       onClose();
     } catch (error) {

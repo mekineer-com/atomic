@@ -78,13 +78,15 @@ afterEach(() => {
 
 describe('AtomReader historical memories', () => {
   it('opens a retained citation read-only and shows missing after hard deletion', async () => {
-    const atom = { ...memory('Retained fictional prose', '2026-01-01T00:00:00Z'), historical: true };
+    const atom = { ...memory('Retained fictional prose', '2026-01-01T00:00:00Z'), historical: true,
+      source: 'episode', published_at: '2024-02-29T00:00:00+12:00' };
     transport.invoke.mockResolvedValueOnce(atom).mockRejectedValueOnce(new Error('memory not found'));
     const container = document.createElement('div');
     const root = createRoot(container);
     try {
       await act(async () => { root.render(<AtomReader atomId={atom.id} viewKey="citation" initialEditing />); });
       expect(container.textContent).toContain('Older version');
+      expect([...container.querySelectorAll('p')].some(p => p.textContent === '2024-02-29')).toBe(true);
       const summary = container.querySelector('textarea');
       expect(summary?.value).toBe(atom.content);
       expect(summary?.readOnly).toBe(true);
