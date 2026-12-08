@@ -549,21 +549,21 @@ impl ServerEvent {
         user_id: String,
         soul_id: String,
     ) -> Option<Self> {
-        use crate::routes::memu_proxy::{atom_from_node, is_memu_id};
+        use crate::routes::memu_proxy::atom_from_node;
 
         Some(match change {
             MemuCommittedChange::Updated { node, previous_summary, memory_id } => {
                 let id = node["id"].as_str()?;
                 if id.starts_with("category:") {
-                    let Some(summaries_revision) = node["summaries_revision"].as_i64() else {
-                        tracing::warn!(category_id = id, "Committed dossier has no review revision");
+                    let (Some(summaries_revision), Some(pending)) =
+                        (node["summaries_revision"].as_i64(), node["pending"].as_bool()) else {
+                        tracing::warn!(category_id = id, "Committed dossier has no review revision or pending status");
                         return None;
                     };
                     Self::MemuReviewsChanged {
                         category_id: id.to_string(),
                         summaries_revision,
-                        pending: node["summary"] != node["approved_summary"]
-                            || node["description"] != node["approved_description"],
+                        pending,
                         category: node,
                         memory_id: memory_id.map(|id| canonical_memory_id(&id)),
                         user_id,
@@ -575,13 +575,6 @@ impl ServerEvent {
                         atom["previous_summary"] = previous_summary.into();
                     }
                     Self::MemuMemoryEdited { atom, user_id, soul_id }
-                } else if is_memu_id(id) {
-                    Self::AtomUpdated {
-                        atom: serde_json::from_value(atom_from_node(&node)).ok()?,
-                        user_id: Some(user_id),
-                        soul_id: Some(soul_id),
-                        database_id: None,
-                    }
                 } else {
                     return None;
                 }
@@ -912,7 +905,7 @@ mod tests {
     fn memu_membership_has_the_same_scoped_wire_event_for_manual_and_chat() {
         let category = serde_json::json!({
             "id": "category:c1", "summaries_revision": 5,
-            "summary": "Current", "approved_summary": "Approved",
+            "summary": "Displayed brief, no prose yet", "approved_summary": null, "pending": false,
             "members": [{"id": "memory:m1"}]
         });
         let change = |memory_id: &str| MemuCommittedChange::Updated {
@@ -938,7 +931,7 @@ mod tests {
         assert_eq!(wire, serde_json::to_value(manual).unwrap());
         assert_eq!(wire["type"], "MemuReviewsChanged");
         assert_eq!(wire["memory_id"], "memory:m1");
-        assert_eq!(wire["pending"], true);
+        assert_eq!(wire["pending"], false);
         assert_eq!(wire["category"], category);
     }
 

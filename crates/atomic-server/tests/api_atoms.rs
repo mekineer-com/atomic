@@ -511,6 +511,7 @@ async fn memu_update_category(path: web::Path<String>, body: web::Json<Value>) -
         "label": "Core",
         "summary": "Category summary",
         "approved_summary": "Category summary",
+        "pending": false,
         "summaries_revision": 5,
         "members": [],
         "created_at": "2026-07-04T00:00:00Z",

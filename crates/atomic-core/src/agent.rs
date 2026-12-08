@@ -245,6 +245,12 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
     ];
     if memu_backed {
         tools.retain(|tool| tool.name != "create_atom");
+        let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
+        edit.description.push_str(" Read the record with get_atom before editing and copy its updated_at for a memory or summaries_revision for a dossier. If the record changed, read it again and reconsider the edit.");
+        edit.parameters["properties"]["updated_at"] =
+            json!({"type":"string","description":"Required for a memory: copy updated_at from get_atom"});
+        edit.parameters["properties"]["summaries_revision"] =
+            json!({"type":"integer","description":"Required for a dossier: copy summaries_revision from get_atom"});
         tools.push(ToolDefinition::new(
             "file_memory",
             "Attach an active memory to a dossier as a member, without changing its prose. Read the dossier with get_atom first. Anchor membership is managed by consolidation.",
@@ -507,6 +513,8 @@ struct MemuNode {
     #[serde(default)]
     dossier_usages: Vec<MemuDossierUsage>,
     #[serde(default)]
+    members: Vec<MemuDossierMember>,
+    #[serde(default)]
     memory_type: Option<String>,
     #[serde(default)]
     happened_at: Option<String>,
@@ -526,6 +534,15 @@ struct MemuNode {
 struct MemuDossierUsage {
     id: String,
     name: String,
+    cited: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MemuDossierMember {
+    id: String,
+    memory_ref: Option<String>,
+    summary: String,
+    status: String,
     cited: bool,
 }
 
@@ -619,6 +636,15 @@ fn render_memu_node(node: &MemuNode) -> String {
     if !summary.is_empty() {
         lines.push(String::new());
         lines.push(summary.to_string());
+    }
+    if !node.members.is_empty() {
+        lines.push("\nDossier members (not part of the dossier prose):".into());
+        for member in &node.members {
+            let reference = member.memory_ref.as_deref().unwrap_or("no memory reference");
+            let citation = if member.cited { "cited" } else { "not cited" };
+            lines.push(format!("- {reference} ({}) | {} | {citation}", member.id, member.status));
+            lines.push(member.summary.clone());
+        }
     }
     lines.join("\n")
 }
@@ -1067,6 +1093,20 @@ impl From<String> for EditAtomError {
     }
 }
 
+impl MemuNode {
+    fn require_memory_version(&self, seen: &str) -> Result<(), EditAtomError> {
+        if seen.is_empty() || self.updated_at.as_deref() != Some(seen) {
+            return Err("Memory changed or its updated_at is missing. Read it with get_atom before changing it.".to_string().into());
+        }
+        Ok(())
+    }
+
+    fn require_dossier_version(&self, seen: Option<i64>) -> Result<i64, EditAtomError> {
+        seen.filter(|revision| self.summaries_revision == Some(*revision))
+            .ok_or_else(|| EditAtomError::Failed("Dossier changed or its summaries_revision is missing. Read it again with get_atom.".into()))
+    }
+}
+
 async fn execute_delete_memory(
     atom_id: &str,
     updated_at: &str,
@@ -1082,9 +1122,7 @@ async fn execute_delete_memory(
     if node.historical {
         return Err("This is an older, read-only version of the memory.".to_string().into());
     }
-    if updated_at.is_empty() || node.updated_at.as_deref() != Some(updated_at) {
-        return Err("Memory changed or its updated_at is missing. Read it with get_atom before deleting.".to_string().into());
-    }
+    node.require_memory_version(updated_at)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
@@ -1139,14 +1177,10 @@ async fn execute_file_memory(
         .ok_or_else(|| "A category: ID is required".to_string())?;
     let memory = args["atom_id"].as_str().filter(|id| id.starts_with("memory:"))
         .ok_or_else(|| "A memory: ID is required".to_string())?;
-    let revision = args["summaries_revision"].as_i64()
-        .ok_or_else(|| "Read the dossier's summaries_revision with get_atom first".to_string())?;
     let dossier = fetch_memu_node(config, category).await?
         .filter(|node| node.id == category)
         .ok_or_else(|| "Dossier not found".to_string())?;
-    if dossier.summaries_revision != Some(revision) {
-        return Err("Dossier changed. Read it again before filing.".to_string().into());
-    }
+    let revision = dossier.require_dossier_version(args["summaries_revision"].as_i64())?;
     let url = memu_tool_url(config, &["category", category, "memory", memory])?;
     let request = reqwest::Client::new().put(url).timeout(Duration::from_secs(30))
         .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
@@ -1187,12 +1221,21 @@ async fn execute_edit_atom(
                 .to_string()
                 .into());
         }
-        let Some(mut existing) = fetch_memu_node(config, atom_id).await? else {
+        let Some(mut existing) = fetch_memu_node(config, atom_id).await?
+            .filter(|node| node.id == atom_id)
+        else {
             return Ok(None);
         };
         if existing.historical {
             return Err("This is an older, read-only version of the memory.".to_string().into());
         }
+        let endpoint = if atom_id.starts_with("memory:") {
+            existing.require_memory_version(tool_args["updated_at"].as_str().unwrap_or(""))?;
+            "memory"
+        } else {
+            existing.require_dossier_version(tool_args["summaries_revision"].as_i64())?;
+            "category"
+        };
         let edits: Vec<AtomEditOperation> = serde_json::from_value(
             tool_args
                 .get("edits")
@@ -1208,26 +1251,18 @@ async fn execute_edit_atom(
             return Err("Cannot update an atom to empty content".to_string().into());
         }
 
-        let endpoint = if atom_id.starts_with("memory:") {
-            "memory"
-        } else {
-            "category"
-        };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("memU client failed: {e}"))?;
+        // This snapshot matched the tool's read token; memU rechecks it at write time.
         let mut payload = json!({
             "summary": summary.trim(),
             "displayed_summary": existing.summary,
             "edited_by": "atomic:agent",
         });
         if endpoint == "category" {
-            payload["summaries_revision"] = json!(
-                existing
-                    .summaries_revision
-                    .ok_or_else(|| "Category review revision is missing".to_string())?
-            );
+            payload["summaries_revision"] = tool_args["summaries_revision"].clone();
             payload["displayed_title"] = json!(existing.label);
             payload["displayed_description"] = json!(existing.description);
         }
@@ -1262,8 +1297,18 @@ async fn execute_edit_atom(
             });
         }
         // A missed notification must not turn a committed edit into a retry.
+        let mut result_summary = if endpoint == "memory" {
+            summary.trim().to_string()
+        } else {
+            "Dossier saved. Read it with get_atom for the current prose.".to_string()
+        };
         match response.json::<serde_json::Value>().await {
-            Ok(node) if node["id"] == atom_id && node["summary"] == summary.trim() => {
+            Ok(node) if node["id"] == atom_id
+                && (endpoint == "category" || node["summary"] == summary.trim()) =>
+            {
+                if let Some(saved_summary) = node["summary"].as_str() {
+                    result_summary = saved_summary.to_string();
+                }
                 on_event(ChatEvent::MemuCommitted {
                     change: MemuCommittedChange::Updated {
                         node,
@@ -1277,7 +1322,7 @@ async fn execute_edit_atom(
             Ok(_) => tracing::debug!("Record changed again before the edit response"),
             Err(e) => tracing::warn!("Edit saved but live update unavailable: {e}"),
         }
-        existing.summary = summary.trim().to_string();
+        existing.summary = result_summary;
         let reference = existing.memory_ref;
         return Ok(Some((memu_node_to_atom(existing), reference)));
     }
@@ -3794,7 +3839,8 @@ mod tests {
             user_id: "TestOwner".into(),
             soul_id: "TestSoul".into(),
         };
-        let args = json!({"atom_id":"memory:fictional", "edits":[{"operation":"append","text":"\naddition"}]});
+        let args = json!({"atom_id":"memory:fictional", "updated_at":"2026-01-01T00:00:01Z",
+            "edits":[{"operation":"append","text":"\naddition"}]});
         let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
         let captured = Arc::clone(&requests);
         Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(move |request: &wiremock::Request| {
@@ -3809,7 +3855,7 @@ mod tests {
             .and(path("/memory/memory:fictional"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_body_json(json!({"id":"memory:fictional","summary":"Base text"})),
+                    .set_body_json(json!({"id":"memory:fictional","summary":"Base text","updated_at":"2026-01-01T00:00:01Z"})),
             )
             .expect(2)
             .mount(&server)
@@ -4085,7 +4131,8 @@ mod tests {
             .bind_user_turn(&user.id, None, vec![], vec![], vec![], false)
             .await
             .unwrap();
-        let args = json!({"atom_id":"category:fictional", "edits":[{"operation":"append", "text":"\naddition"}]});
+        let args = json!({"atom_id":"category:fictional", "summaries_revision":7,
+            "edits":[{"operation":"append", "text":"\naddition"}]});
         assert!(
             tools
                 .execute("edit-first", "edit_atom", args.clone())
@@ -6502,6 +6549,85 @@ mod tests {
     }
 
     #[test]
+    fn edit_snapshot_parameters_are_integrated_only() {
+        for integrated in [false, true] {
+            let edit = get_tools(integrated).into_iter().find(|tool| tool.name == "edit_atom").unwrap();
+            assert_eq!(edit.parameters["required"], json!(["atom_id", "edits"]));
+            for field in ["updated_at", "summaries_revision"] {
+                assert_eq!(edit.parameters["properties"].get(field).is_some(), integrated);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn memu_edit_checks_read_snapshot_and_returns_saved_dossier_prose() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
+
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("edit-snapshot.db")).unwrap();
+        let server = MockServer::start().await;
+        let config = MemuToolConfig {
+            base_url: server.uri(),
+            user_id: "TestOwner".into(),
+            soul_id: "TestSoul".into(),
+        };
+        Mock::given(method("GET")).and(path("/memory/memory:m1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"memory:m1", "summary":"Owner saved text", "updated_at":"2026-01-01T00:00:02Z"
+            }))).expect(2).mount(&server).await;
+        Mock::given(method("PATCH")).and(path("/memory/memory:m1"))
+            .respond_with(ResponseTemplate::new(409)).expect(0).mount(&server).await;
+        Mock::given(method("GET")).and(path("/memory/category:c1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"category:c1", "kind":"category", "summary":"Owner saved text",
+                "label":"Field notes", "description":"Observations", "summaries_revision":2,
+                "members":[
+                    {"id":"memory:m1","memory_ref":"[M42]","status":"Active","cited":true,"summary":"Filed text"},
+                    {"id":"memory:m2","memory_ref":null,"status":"Inactive","cited":false,"summary":"Older text"}
+                ]
+            }))).expect(4).mount(&server).await;
+        let saved = json!({"id":"category:c1", "summary":"## unlabeled\nNew prose", "summaries_revision":3});
+        Mock::given(method("PATCH")).and(path("/category/category:c1"))
+            .and(body_json(json!({"summary":"New prose", "displayed_summary":"Owner saved text",
+                "displayed_title":"Field notes", "displayed_description":"Observations",
+                "summaries_revision":2, "edited_by":"atomic:agent"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(saved.clone()))
+            .expect(1).mount(&server).await;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&events);
+        let on_event: ChatEventCallback = Arc::new(move |event| {
+            if let ChatEvent::MemuCommitted { change: MemuCommittedChange::Updated { node, .. }, .. } = event {
+                observed.lock().unwrap().push(node);
+            }
+        });
+        let edit = async |args: &serde_json::Value| {
+            execute_edit_atom(&core.storage, args, None, None, Arc::new(|_| {}), Some(&config), &on_event).await
+        };
+        let edits = json!([{"operation":"replace_all", "content":"New prose"}]);
+        let mut memory = json!({"atom_id":"memory:m1", "edits":edits});
+        assert!(matches!(edit(&memory).await, Err(EditAtomError::Failed(e)) if e.contains("updated_at")));
+        memory["updated_at"] = json!("2026-01-01T00:00:01Z");
+        assert!(matches!(edit(&memory).await, Err(EditAtomError::Failed(e)) if e.contains("updated_at")));
+        let mut dossier = json!({"atom_id":"category:c1", "edits":edits});
+        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("summaries_revision")));
+        dossier["summaries_revision"] = json!(1);
+        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("summaries_revision")));
+
+        let (_, members, _) = execute_get_atom(&core.storage, "category:c1", 7, 3, &[], Some(&config))
+            .await.unwrap().unwrap();
+        assert!(members.contains("Call get_atom again with offset=10"));
+        assert!(members.contains("[M42] (memory:m1) | Active | cited\nFiled text"));
+        assert!(members.contains("(memory:m2) | Inactive | not cited"));
+        assert!(!members.contains("Older text"));
+
+        dossier["summaries_revision"] = json!(2);
+        let Ok(Some((result, _))) = edit(&dossier).await else { panic!("Dossier edit failed") };
+        assert_eq!(result.atom.snippet, "## unlabeled\nNew prose");
+        assert_eq!(*events.lock().unwrap(), vec![saved]);
+    }
+
+    #[test]
     fn memu_node_to_atom_uses_stable_category_ids() {
         let node = MemuNode {
             id: "memory:m1".to_string(),
@@ -6518,6 +6644,7 @@ mod tests {
                 name: "Sketches".to_string(),
                 cited: true,
             }],
+            members: vec![],
             memory_type: Some("episode".to_string()),
             happened_at: None,
             created_at: None,

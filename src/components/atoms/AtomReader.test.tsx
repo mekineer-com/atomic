@@ -512,10 +512,11 @@ describe('AtomReader stale snapshots', () => {
   });
 
   it.each([false, true].flatMap(dirty => [
-    'memory not found', 'HTTP 404: memory not found', null, 'Fictional network unavailable',
+    'memory not found', 'HTTP 404: memory not found', null, 'historical', 'Fictional network unavailable',
   ].map(error => ({ dirty, error }))))('revalidates retained history without losing a draft ($dirty, $error)', async ({ dirty, error }) => {
     transport.invoke.mockResolvedValueOnce(memory('original memory', '2026-01-01T00:00:00Z'));
-    if (error === null) transport.invoke.mockResolvedValueOnce(null);
+    if (error === 'historical') transport.invoke.mockResolvedValueOnce({ ...memory('original memory', '2026-01-01T00:00:00Z'), historical: true });
+    else if (error === null) transport.invoke.mockResolvedValueOnce(null);
     else transport.invoke.mockRejectedValueOnce(error);
     useUIStore.setState({ tabs: [{ id: 'tab-1', stack: [], stackIndex: 0, ordinal: 1 }], activeTabId: 'tab-1' });
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -532,7 +533,9 @@ describe('AtomReader stale snapshots', () => {
       await act(async () => { root.render(<ReaderHarness />); });
       const missing = error !== 'Fictional network unavailable';
       expect(useUIStore.getState().tabs[0].retired === true).toBe(dirty && missing);
-      if (missing && !dirty) {
+      if (error === 'historical' && !dirty) {
+        expect(container.textContent).toContain('Older version (read-only)');
+      } else if (missing && !dirty) {
         expect(container.textContent).toContain('Atom not found');
         expect(container.querySelector('textarea')).toBeNull();
       } else {
@@ -614,11 +617,12 @@ describe('AtomReader stale snapshots', () => {
     await act(async () => { root.unmount(); });
   });
 
-  it.each(['memory not found', 'HTTP 404: memory not found', null])('keeps a dirty snapshot and handles missing current state: %s', async (missing) => {
+  it.each(['memory not found', 'HTTP 404: memory not found', null, 'historical'])('keeps a dirty snapshot and handles missing current state: %s', async (missing) => {
     transport.invoke
       .mockResolvedValueOnce(memory('original memory', '2026-01-01T00:00:00Z'))
       .mockResolvedValueOnce(memory('external memory', '2026-01-02T00:00:00Z'));
-    if (missing === null) transport.invoke.mockResolvedValueOnce(null);
+    if (missing === 'historical') transport.invoke.mockResolvedValueOnce({ ...memory('retained text', '2026-01-01T00:00:00Z'), historical: true });
+    else if (missing === null) transport.invoke.mockResolvedValueOnce(null);
     else transport.invoke.mockRejectedValueOnce(missing);
     useUIStore.setState({
       tabs: [{

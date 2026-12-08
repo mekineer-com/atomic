@@ -279,7 +279,7 @@ export function AtomReader({
     const currentAtom = atomRef.current;
     setLoadError(null);
     if (tabId && dirtyRef.current && currentAtom && (!fetchedAtom || memuEditableFieldsChanged(currentAtom, fetchedAtom))) {
-      retire(Boolean(fetchedAtom));
+      retire(Boolean(fetchedAtom && !fetchedAtom.historical));
       return;
     }
     if (fetchedAtom && cacheKey) atomDetailCache.set(cacheKey, fetchedAtom);
@@ -448,7 +448,8 @@ export function AtomReader({
           onFetchCurrent={fetchCurrentAtom}
           onOpenCurrent={async () => {
             try {
-              if (!await fetchCurrentAtom()) {
+              const current = await fetchCurrentAtom();
+              if (!current || current.historical) {
                 setCurrentAvailable(false);
                 return;
               }
@@ -505,7 +506,7 @@ export function AtomReader({
           onAtomUpdated={(updated) => {
             if (retiredRef.current || (memuReader && !currentRef.current)) return;
             if (tabId && dirtyRef.current && atomRef.current && memuEditableFieldsChanged(atomRef.current, updated)) {
-              retire(true);
+              retire(!updated.historical);
               return;
             }
             atomRef.current = updated;
@@ -639,7 +640,7 @@ function AtomReaderContent({
             return null;
           }
           if (!memuEditableFieldsChanged(atom, current)) return attempt(current, false);
-          onConflict(true);
+          onConflict(!current.historical);
           return null;
         }
         if (isStaleSummaryError(error) || isMissingMemoryError(error)) {
