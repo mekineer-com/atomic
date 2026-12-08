@@ -1928,8 +1928,7 @@ async fn test_memu_api_chat_creates_typed_memory_in_trusted_scope() {
     assert_eq!(response["tool_calls"][0]["tool_name"], "create_atom");
     assert_eq!(response["tool_calls"][0]["status"], "complete");
     let output = response["tool_calls"][0]["tool_output"].as_str().unwrap();
-    assert!(output.contains("memory:chat-created"));
-    assert!(output.contains("[M42]"));
+    assert_eq!(output, "Created [M42]");
     {
         let requests = model.requests.lock().unwrap();
         let create = &requests[0]["tools"].as_array().unwrap().iter()
