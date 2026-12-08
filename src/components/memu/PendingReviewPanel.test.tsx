@@ -16,6 +16,7 @@ const transport = vi.hoisted(() => ({
 vi.mock('../../lib/transport', () => ({ getTransport: () => transport }));
 
 import { PendingReviewPanel } from './PendingReviewPanel';
+import { normalizeServerEvent } from '../../lib/transport/event-normalizer';
 
 afterEach(() => {
   transport.invoke.mockReset();
@@ -317,6 +318,36 @@ describe('PendingReviewPanel', () => {
     expect(textarea.value).toBe('local draft');
     expect(textarea.readOnly).toBe(true);
     await act(async () => { root.unmount(); });
+  });
+
+  it('adds a Soul-edited memory and advances its before/after pair without replacing another draft', async () => {
+    transport.invoke.mockResolvedValue({ items: [{ id: 'memory:other', summary: 'Other memory' }],
+      categories: [], soul_summaries: [], summaries_revision: 1 });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const draft = container.querySelector('textarea')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Local draft');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      for (const [before, after] of [['First', 'Second'], ['Second', 'Third']]) {
+        const change = normalizeServerEvent({ type: 'MemuMemoryEdited', atom: {
+          id: 'memory:m2', content: after, previous_summary: before, approved_at: null,
+          memory_ref: 27, source: 'knowledge', tags: [], dossier_usages: [],
+        } })!;
+        await act(async () => { transport.listeners.get(change.event)?.(change.payload); });
+        expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Before last edit"]')?.value).toBe(before);
+        expect(container.querySelector<HTMLTextAreaElement>('[aria-label="After"]')?.value).toBe(after);
+        expect(container.textContent).toContain('M27');
+        expect(draft.value).toBe('Local draft');
+        expect(draft.readOnly).toBe(false);
+      }
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
   });
 
   it('does not let an in-flight reload restore a memory changed by an event', async () => {

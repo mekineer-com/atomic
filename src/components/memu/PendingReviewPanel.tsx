@@ -226,7 +226,7 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
     }));
   }), [loadReviews, markStale]);
 
-  useEffect(() => getTransport().subscribe<AtomWithTags>('atom-updated', (atom) => {
+  useEffect(() => getTransport().subscribe<AtomWithTags & { previous_summary?: string }>('atom-updated', (atom) => {
     if (stale.current || !atom.id.startsWith('memory:')) return;
     reviewEvents.current += 1;
     const id = atom.id;
@@ -236,12 +236,19 @@ export function PendingReviewPanel({ onStale }: { onStale?: () => void } = {}) {
       return;
     }
     if (busyReviews.current.has(reviewKey)) return;
-    setReviews((current) => ({
-      ...current,
-      items: atom.approved_at
-        ? current.items.filter((item) => item.id !== id)
-        : current.items.map((item) => item.id === id ? { ...item, summary: atom.content } : item),
-    }));
+    setReviews((current) => {
+      if (atom.approved_at) return { ...current, items: current.items.filter((item) => item.id !== id) };
+      const edited = atom.previous_summary === undefined ? null : {
+        id, summary: atom.content, previous_summary: atom.previous_summary,
+        memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
+        category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
+      };
+      if (edited && !current.items.some(item => item.id === id)) {
+        return { ...current, items: [...current.items, edited] };
+      }
+      return { ...current, items: current.items.map(item => item.id === id
+        ? { ...item, summary: atom.content, ...edited } : item) };
+    });
   }), [markStale]);
 
   useEffect(() => getTransport().subscribe<{ id: string; by_agent?: boolean }>('memu-memory-deleted', ({ id, by_agent }) => {

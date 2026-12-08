@@ -349,6 +349,11 @@ pub enum ServerEvent {
         soul_id: String,
         by_agent: bool,
     },
+    MemuMemoryEdited {
+        atom: serde_json::Value,
+        user_id: String,
+        soul_id: String,
+    },
 
     /// The per-DB `dashboard.featured_report_id` pointer changed.
     /// Broadcast on every write through the dashboard route so the
@@ -514,6 +519,7 @@ impl ServerEvent {
             | Self::MemuSoulSummaryChanged {
                 user_id, soul_id, ..
             }
+            | Self::MemuMemoryEdited { user_id, soul_id, .. }
             | Self::MemuMemoryDeleted {
                 user_id, soul_id, ..
             } => Some((user_id, soul_id)),
@@ -604,6 +610,11 @@ impl ServerEvent {
             },
             atomic_core::ChatEvent::MemuMemoryDeleted { id, user_id, soul_id } => {
                 Self::MemuMemoryDeleted { id, user_id, soul_id, by_agent: true }
+            }
+            atomic_core::ChatEvent::MemuMemoryEdited { node, previous_summary, user_id, soul_id } => {
+                let mut atom = crate::routes::memu_proxy::atom_from_node(&node);
+                atom["previous_summary"] = previous_summary.into();
+                Self::MemuMemoryEdited { atom, user_id, soul_id }
             }
             atomic_core::ChatEvent::MemuReviewsChanged { category_id, summaries_revision, pending, user_id, soul_id } => {
                 Self::MemuReviewsChanged { category_id, summaries_revision, pending, user_id, soul_id }

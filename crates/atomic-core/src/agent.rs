@@ -97,6 +97,12 @@ pub enum ChatEvent {
         user_id: String,
         soul_id: String,
     },
+    MemuMemoryEdited {
+        node: serde_json::Value,
+        previous_summary: String,
+        user_id: String,
+        soul_id: String,
+    },
     MemuReviewsChanged {
         category_id: String,
         summaries_revision: i64,
@@ -1168,6 +1174,7 @@ async fn execute_edit_atom(
     canvas_cache: Option<&crate::CanvasCache>,
     on_embedding_event: Arc<dyn Fn(EmbeddingEvent) + Send + Sync + 'static>,
     memu_tool_config: Option<&MemuToolConfig>,
+    on_event: &ChatEventCallback,
 ) -> Result<Option<(AtomWithTags, Option<i64>)>, EditAtomError> {
     let atom_id = tool_args["atom_id"].as_str().unwrap_or("");
     if let Some(config) = memu_tool_config {
@@ -1255,7 +1262,19 @@ async fn execute_edit_atom(
                 EditAtomError::Failed(message)
             });
         }
-        // The successful write is authoritative; its optional body is not needed.
+        // A missed notification must not turn a committed edit into a retry.
+        if endpoint == "memory" {
+            match response.json::<serde_json::Value>().await {
+                Ok(node) if node["id"] == atom_id && node["summary"] == summary.trim() => {
+                    on_event(ChatEvent::MemuMemoryEdited {
+                        node, previous_summary: existing.summary.clone(),
+                        user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
+                    });
+                }
+                Ok(_) => tracing::debug!("Memory changed again before the edit response"),
+                Err(e) => tracing::warn!("Memory saved but live update unavailable: {e}"),
+            }
+        }
         existing.summary = summary.trim().to_string();
         let reference = existing.memory_ref;
         return Ok(Some((memu_node_to_atom(existing), reference)));
@@ -2538,6 +2557,7 @@ impl ChatToolSession {
                     self.canvas_cache.as_ref(),
                     Arc::clone(&on_embedding_event),
                     self.memu_tool_config.as_ref(),
+                    &self.on_event,
                 )
                 .await
                 {
@@ -3793,14 +3813,19 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
+        let first_patch = std::sync::atomic::AtomicBool::new(true);
         Mock::given(method("PATCH"))
             .and(path("/memory/memory:fictional"))
             .and(body_json(
                 json!({"summary":"Base text\naddition","displayed_summary":"Base text","edited_by":"atomic:agent"}),
             ))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_string("Unusable optional response body"),
-            )
+            .respond_with(move |_: &wiremock::Request| {
+                if first_patch.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    ResponseTemplate::new(200).set_body_json(json!({"id":"memory:fictional","summary":"Base text\naddition"}))
+                } else {
+                    ResponseTemplate::new(200).set_body_string("Unusable optional response body")
+                }
+            })
             .expect(2)
             .mount(&server)
             .await;
@@ -3823,8 +3848,15 @@ mod tests {
             )
             .await
             .unwrap();
+        let edits = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&edits);
+        let observe_edit = move |event| {
+            if let ChatEvent::MemuMemoryEdited { node, previous_summary, user_id, soul_id } = event {
+                observed.lock().unwrap().push((node["summary"].clone(), previous_summary, user_id, soul_id));
+            }
+        };
         assert!(
-            core.execute_saved_chat_turn(cid, &user.id, |_| {}, settings.clone(), scope.clone())
+            core.execute_saved_chat_turn(cid, &user.id, observe_edit.clone(), settings.clone(), scope.clone())
                 .await
                 .is_err()
         );
@@ -3853,9 +3885,10 @@ mod tests {
         .await
         .unwrap();
         let result = core
-            .execute_saved_chat_turn(cid, &user.id, |_| {}, settings.clone(), scope.clone())
+            .execute_saved_chat_turn(cid, &user.id, observe_edit, settings.clone(), scope.clone())
             .await
             .unwrap();
+        assert_eq!(*edits.lock().unwrap(), vec![(json!("Base text\naddition"), "Base text".to_string(), "TestOwner".to_string(), "TestSoul".to_string())]);
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.citations.len(), 1);
         assert_eq!(result.citations[0].citation_index, 1);

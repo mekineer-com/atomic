@@ -35,6 +35,7 @@ export function normalizeServerEvent(data: Record<string, unknown>): NormalizedE
     case 'AtomCreated':
       return { event: 'atom-created', payload: data.atom };
     case 'AtomUpdated':
+    case 'MemuMemoryEdited':
       return { event: 'atom-updated', payload: data.atom };
     case 'MemuReviewsChanged':
       return { event: 'memu-reviews-changed', payload: {
