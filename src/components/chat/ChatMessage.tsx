@@ -264,7 +264,7 @@ export function ChatMessage({ message, isStreaming = false, onViewAtom, searchQu
               during streaming (from streamingToolCalls) and persisted after
               completion (from message.tool_calls). */}
           {message.tool_calls && message.tool_calls.length > 0 && (
-            <ToolCallList calls={message.tool_calls} />
+            <ToolCallList calls={message.tool_calls} isStreaming={isStreaming} />
           )}
 
           {/* Message content */}
@@ -346,13 +346,20 @@ function displayTitleForAtom(atom: Pick<AtomSummary, 'id' | 'title' | 'snippet'>
   return atom.id.slice(0, 8);
 }
 
-function ToolCallList({ calls }: { calls: ChatToolCall[] }) {
+function ToolCallList({ calls, isStreaming }: { calls: ChatToolCall[]; isStreaming: boolean }) {
+  const running = isStreaming && calls.find(call => call.status === 'running');
+  const failed = calls.filter(call => call.status === 'failed').length;
   return (
-    <div className="mb-2 space-y-1">
+    <details className="mb-2 space-y-1">
+      <summary className="cursor-pointer text-xs hover:underline">
+        {calls.length} {calls.length === 1 ? 'step' : 'steps'}
+        {running && <> · running <code>{running.tool_name}</code></>}
+        {failed > 0 && <> · {failed} failed</>}
+      </summary>
       {calls.map((call) => (
         <ToolCallCard key={call.id} call={call} />
       ))}
-    </div>
+    </details>
   );
 }
 

@@ -150,8 +150,19 @@ it.each(['refused', 'unknown'])('keeps a %s draft and never clears newer typing 
       messages:[{ id:'partial-user', conversation_id:'different-chat', role:'user', content:'Edit a note',
         created_at:'', message_index:0, citations:[], tool_calls:[call] }] }));
     expect(container.textContent?.match(/edit_atom/g)).toHaveLength(1);
-    await act(async () => useChatStore.setState({ isStreaming:true, streamingToolCalls:[call] }));
+    const steps = () => container.querySelector<HTMLDetailsElement>('details')!;
+    expect(steps().open).toBe(false);
+    expect(steps().querySelector('summary')?.textContent).toBe('1 step');
+    const filing = { ...call, id:'filing', tool_name:'file_memory', status:'running' as const };
+    await act(async () => useChatStore.setState({ isStreaming:true, streamingToolCalls:[call, filing] }));
     expect(container.textContent?.match(/edit_atom/g)).toHaveLength(1);
+    expect(steps().querySelector('summary')?.textContent).toBe('2 steps · running file_memory');
+    steps().querySelector('summary')!.click();
+    expect(steps().open).toBe(true);
+    await act(async () => useChatStore.setState({ streamingToolCalls:[call, { ...filing, status:'complete' }] }));
+    expect(steps().open).toBe(true);
+    expect(steps().querySelector('summary')?.textContent).toBe('2 steps');
+    expect(steps().querySelectorAll('details')).toHaveLength(2);
   } finally {
     await act(async () => root.unmount());
     useChatStore.setState(previous);
