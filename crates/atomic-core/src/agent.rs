@@ -2684,7 +2684,7 @@ async fn run_agent_loop(
 ) -> Result<(String, ChatToolRecords), String> {
     let provider = create_streaming_llm_provider(&provider_config)
         .map_err(|e| format!("Failed to create streaming provider: {}", e))?;
-    let max_iterations = 10;
+    let max_iterations = if ctx.tools.memu_tool_config.is_some() { 30 } else { 10 };
 
     for _iteration in 0..max_iterations {
         let config = LlmConfig::new(&model).with_params(
