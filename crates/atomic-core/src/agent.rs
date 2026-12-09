@@ -244,12 +244,19 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ),
     ];
     if memu_backed {
+        tools.push(ToolDefinition::new(
+            "search_entities",
+            "Find existing entities by name or alias. Namesakes are separate matches.",
+            json!({"type":"object", "properties":{
+                "query":{"type":"string","description":"Name or alias to look for."}
+            }, "required":["query"]}),
+        ));
         for tool in tools.iter_mut().filter(|t| matches!(t.name.as_str(), "get_atom" | "edit_atom")) {
             tool.parameters["properties"]["atom_id"]["description"] =
                 json!("For a memory, use its [M#], e.g. [M42]. Otherwise use the atom ID.");
         }
         let create = tools.iter_mut().find(|tool| tool.name == "create_atom").unwrap();
-        create.description = "Tool to create a new memory. It is saved immediately for review. Use the returned [M#] to cite it or work with it.".into();
+        create.description = "Tool to create a new memory. It is saved immediately for review. Use the first line's [M#] to cite it or work with it. Similar memories, if shown, are suggestions only.".into();
         create.parameters = json!({"type":"object", "properties":{
             "content":{"type":"string","description":"The memory in your own words, first person for yourself."},
             "memory_type":{"type":"string","enum":["profile","behavior","social","knowledge","episode"],
@@ -543,6 +550,10 @@ struct MemuNode {
     #[serde(default)]
     category_names: Vec<String>,
     #[serde(default)]
+    entity_ids: Vec<String>,
+    #[serde(default)]
+    entity_names: Vec<String>,
+    #[serde(default)]
     score: Option<f32>,
 }
 
@@ -655,6 +666,9 @@ fn render_memu_node(node: &MemuNode) -> String {
     for dossier in &node.dossier_usages {
         let usage = if dossier.cited { "Cited in" } else { "Filed in (not cited)" };
         lines.push(format!("{usage}: {} ({})", dossier.name, dossier.id));
+    }
+    for (id, name) in node.entity_ids.iter().zip(&node.entity_names) {
+        lines.push(format!("Mentions: {name} ({id})"));
     }
     if let Some(memory_type) = node
         .memory_type
@@ -845,6 +859,38 @@ async fn forward_atomic_prompt_log(
         })
         .send()
         .await;
+}
+
+#[derive(Deserialize)]
+struct EntityMatch {
+    atom_id: String,
+    name: String,
+    entity_type: String,
+    ignored: bool,
+    properties: EntityAliases,
+}
+
+#[derive(Deserialize)]
+struct EntityAliases {
+    aliases: Option<Vec<String>>,
+}
+
+async fn search_entities(config: &MemuToolConfig, query: &str) -> Result<Vec<EntityMatch>, String> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Err("Enter a name or alias.".into());
+    }
+    #[derive(Deserialize)]
+    struct EntityList { entities: Vec<EntityMatch> }
+    let url = memu_tool_url(config, &["integration", "atomic", "entities"])?;
+    let list = reqwest::Client::new().get(url).timeout(Duration::from_secs(30))
+        .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
+        .send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?
+        .json::<EntityList>().await.map_err(|e| e.to_string())?;
+    Ok(list.entities.into_iter().filter(|entity| {
+        !entity.ignored && (entity.name.to_lowercase().contains(&query)
+            || entity.properties.aliases.iter().flatten().any(|alias| alias.to_lowercase().contains(&query)))
+    }).collect())
 }
 
 async fn execute_search_atoms(
@@ -1259,6 +1305,27 @@ async fn create_chat_memory(
     let response = send_memory_mutation(request, "create_atom").await?;
     // A successful write is not safe to repeat even if its receipt is missing.
     Ok(response.json().await.unwrap_or(serde_json::Value::Null))
+}
+
+async fn fetch_similar_chat_memories(
+    config: &MemuToolConfig,
+    atom_id: &str,
+) -> Result<Vec<MemuNode>, String> {
+    let url = memu_tool_url(config, &["integration", "atomic", "similar", atom_id])?;
+    let response = reqwest::Client::new()
+        .get(url)
+        .query(&[
+            ("user_id", config.user_id.as_str()),
+            ("soul_id", config.soul_id.as_str()),
+            ("limit", "5"),
+            ("min_similarity", "0.6"),
+        ])
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.to_string())?;
+    response.json().await.map_err(|e| e.to_string())
 }
 
 async fn execute_file_memory(
@@ -1810,7 +1877,7 @@ fn saved_created_marker(call: &ChatToolCall) -> Option<&str> {
     if call.tool_name != "create_atom" || call.status != "complete" || call.outcome_unknown() {
         return None;
     }
-    let marker = call.tool_output.as_ref()?.as_str()?.strip_prefix("Created ")?;
+    let marker = call.tool_output.as_ref()?.as_str()?.lines().next()?.strip_prefix("Created ")?;
     chat_memory_ref(marker)?;
     Some(marker)
 }
@@ -2548,6 +2615,28 @@ impl ChatToolSession {
                 0,
                 true,
             ),
+            "search_entities" => {
+                let query = tool_args["query"].as_str().unwrap_or("");
+                match search_entities(self.memu_tool_config.as_ref().expect("integrated tool"), query).await {
+                    Ok(matches) if matches.is_empty() => ("No matching entities.".into(), 0, false),
+                    Ok(matches) => {
+                        let total = matches.len();
+                        let mut lines = Vec::new();
+                        for entity in matches.into_iter().take(8) {
+                            let mut label = format!("{} ({})", entity.name, entity.entity_type);
+                            if let Some(aliases) = entity.properties.aliases.filter(|a| !a.is_empty()) {
+                                label.push_str(&format!("; aliases: {}", aliases.join(", ")));
+                            }
+                            let index = self.add_citation(entity.atom_id.clone(), None, label.clone(), None);
+                            lines.push(format!("[{index}] {label} ({})", entity.atom_id));
+                        }
+                        let count = lines.len();
+                        if total > count { lines.push(format!("Showing {count} of {total}; narrow the query.")); }
+                        (lines.join("\n"), count as i32, false)
+                    }
+                    Err(e) => (format!("Entity search failed: {e}"), 0, true),
+                }
+            }
             "search_atoms" => {
                 let query = tool_args["query"].as_str().unwrap_or("");
                 let limit = tool_args["limit"].as_i64().unwrap_or(5) as i32;
@@ -2687,19 +2776,39 @@ impl ChatToolSession {
                 }
             }
             "create_atom" if self.memu_tool_config.is_some() => {
-                let config = self.memu_tool_config.as_ref().expect("integrated tool");
-                match create_chat_memory(&tool_args, config).await {
+                let config = self.memu_tool_config.clone().expect("integrated tool");
+                match create_chat_memory(&tool_args, &config).await {
                     Ok(node) => match (node["id"].as_str(), node["memory_ref"].as_i64()) {
                         (Some(id), Some(reference)) if id.starts_with("memory:") => {
-                            let scope = (config.user_id.clone(), config.soul_id.clone());
-                            let index = self.add_citation(id.to_string(), None,
+                            let id = id.to_string();
+                            let index = self.add_citation(id.clone(), None,
                                 node["summary"].as_str().unwrap_or_default().chars().take(200).collect(), Some(reference));
                             let marker = citation_marker(index, Some(reference));
                             (self.on_event)(ChatEvent::MemuCommitted {
-                                user_id: scope.0, soul_id: scope.1,
+                                user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
                                 change: MemuCommittedChange::Created { node },
                             });
-                            (format!("Created {marker}"), 1, false)
+                            let mut result = format!("Created {marker}");
+                            let mut count = 1;
+                            match fetch_similar_chat_memories(&config, &id).await {
+                                Ok(neighbors) => {
+                                    let citable = neighbors.into_iter().filter_map(|node| {
+                                        let reference = node.memory_ref.filter(|number| *number > 0)?;
+                                        node.id.starts_with("memory:").then_some((node, reference))
+                                    });
+                                    for (node, reference) in citable {
+                                        let excerpt: String = node.summary.trim().chars().take(200).collect();
+                                        let index = self.add_citation(node.id, None, excerpt.clone(), Some(reference));
+                                        if count == 1 {
+                                            result.push_str("\n\nSimilar memories (suggestions only):");
+                                        }
+                                        result.push_str(&format!("\n- {} {excerpt}", citation_marker(index, Some(reference))));
+                                        count += 1;
+                                    }
+                                }
+                                Err(error) => tracing::debug!("Memory saved but Similar lookup failed: {error}"),
+                            }
+                            (result, count, false)
                         }
                         _ => ("Memory saved, but its reference is unavailable. Search for it; do not create it again.".into(), 1, false),
                     },
@@ -6777,9 +6886,9 @@ mod tests {
 
     #[tokio::test]
     async fn integrated_create_distinguishes_saved_success_conflict_and_unknown_on_resume() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
 
-        for status in [201, 204, 409, 500] {
+        for (status, similar_status) in [(201, Some(200)), (201, Some(503)), (204, None), (409, None), (500, None)] {
             let dir = TempDir::new().unwrap();
             let db_path = dir.path().join("create-replay.db");
             let core = AtomicCore::open_or_create(&db_path).unwrap();
@@ -6808,6 +6917,23 @@ mod tests {
                     "text": args["content"], "memory_type": "knowledge",
                 })))
                 .respond_with(reply).expect(1).mount(&server).await;
+            if let Some(similar_status) = similar_status {
+                let reply = if similar_status == 200 {
+                    ResponseTemplate::new(200).set_body_json(json!([
+                        {"id":"memory:pending", "memory_ref":43, "summary":"The dish tracks a pulsar.", "approved_at":null},
+                        {"id":"memory:approved", "memory_ref":44, "summary":"A telescope can map radio sources.", "approved_at":"2026-01-01"},
+                        {"id":"memory:unreferenced", "summary":"Not citable in this reply."}
+                    ]))
+                } else {
+                    ResponseTemplate::new(503)
+                };
+                Mock::given(method("GET")).and(path("/integration/atomic/similar/memory:created"))
+                    .and(query_param("user_id", "TestOwner"))
+                    .and(query_param("soul_id", "TestSoul"))
+                    .and(query_param("limit", "5"))
+                    .and(query_param("min_similarity", "0.6"))
+                    .respond_with(reply).expect(1).mount(&server).await;
+            }
 
             let events = Arc::new(Mutex::new(Vec::new()));
             let observe = {
@@ -6852,7 +6978,15 @@ mod tests {
                 let first = first.unwrap();
                 assert!(!first.is_error);
                 if status == 201 {
-                    assert_eq!(first.content, "Created [M42]");
+                    assert_eq!(first.content.lines().next(), Some("Created [M42]"));
+                    if similar_status == Some(200) {
+                        assert!(first.content.contains("Similar memories (suggestions only):"));
+                        assert!(first.content.contains("[M43] The dish tracks a pulsar."));
+                        assert!(first.content.contains("[M44] A telescope can map radio sources."));
+                        assert!(!first.content.contains("memory:") && !first.content.contains("Not citable"));
+                    } else {
+                        assert_eq!(first.content, "Created [M42]");
+                    }
                 } else {
                     assert!(first.content.contains("reference is unavailable"));
                 }
@@ -6860,9 +6994,24 @@ mod tests {
                 let replay = resumed.execute("create-again", "create_atom", args.clone()).await.unwrap();
                 assert!(!replay.is_error);
                 assert_eq!(replay.content, first.content);
-                assert_eq!(resumed.finish().tool_calls.len(), 1);
+                let replayed = resumed.finish();
+                assert_eq!(replayed.tool_calls.len(), 1);
+                assert_eq!(replayed.citations.len(), saved.citations.len());
             }
-            assert_eq!(saved.citations.len(), usize::from(status == 201));
+            let citations: Vec<_> = saved.citations.iter()
+                .map(|row| (row.atom_id.as_str(), row.memory_ref, row.excerpt.as_str()))
+                .collect();
+            let mut expected = Vec::new();
+            if status == 201 {
+                expected.push(("memory:created", Some(42), args["content"].as_str().unwrap()));
+            }
+            if similar_status == Some(200) {
+                expected.extend([
+                    ("memory:pending", Some(43), "The dish tracks a pulsar."),
+                    ("memory:approved", Some(44), "A telescope can map radio sources."),
+                ]);
+            }
+            assert_eq!(citations, expected);
             if status == 201 {
                 let events = events.lock().unwrap();
                 assert_eq!(events.len(), 1);
@@ -6876,6 +7025,7 @@ mod tests {
             let recap = recap_messages(&conversation, "close-out", "Fictional recap instruction");
             let prompt = recap.last().unwrap().content.as_deref().unwrap();
             assert!(!prompt.contains(args["content"].as_str().unwrap()));
+            assert!(!prompt.contains("[M43]") && !prompt.contains("The dish tracks a pulsar."));
             let (_, digest) = prompt.rsplit_once('\n').unwrap();
             let actions: serde_json::Value = serde_json::from_str(digest).unwrap();
             assert_eq!(actions.as_array().unwrap().len(), 1);
@@ -6886,7 +7036,8 @@ mod tests {
                 409 => assert!(outcome.contains("409") && !outcome.contains("[M")),
                 _ => assert_eq!(outcome, "unknown"),
             }
-            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+            assert_eq!(server.received_requests().await.unwrap().len(), 1 + usize::from(similar_status.is_some()));
+            server.verify().await;
         }
     }
 
@@ -7129,6 +7280,8 @@ mod tests {
             updated_at: Some("2026-01-01T00:00:01+00:00".to_string()),
             category_ids: vec!["c1".to_string()],
             category_names: vec!["Core".to_string()],
+            entity_ids: vec!["entity:e1".into()],
+            entity_names: vec!["Paper Harbor".into()],
             score: None,
         };
         let rendered = render_memu_node(&node);
@@ -7137,11 +7290,44 @@ mod tests {
         assert!(rendered.contains("Older version (read-only)"));
         assert!(rendered.contains("get_atom: [M43]"));
         assert!(rendered.contains("Cited in: Sketches (category:c2)"));
+        assert!(rendered.contains("Mentions: Paper Harbor (entity:e1)"));
         assert!(rendered.contains("updated_at: 2026-01-01T00:00:01+00:00"));
         let atom = memu_node_to_atom(node);
 
         assert_eq!(atom.tags[0].id, "category:c1");
         assert_eq!(atom.tags[0].name, "Core");
+    }
+
+    #[tokio::test]
+    async fn entity_search_returns_scoped_namesakes_and_aliases_without_picking_one() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path, query_param}};
+        assert!(!get_tools(false).iter().any(|t| t.name == "search_entities"));
+        let server = MockServer::start().await;
+        let entity = |id, name, kind, aliases, ignored| json!({
+            "atom_id":id, "name":name, "entity_type":kind, "ignored":ignored, "properties":{"aliases":aliases}
+        });
+        Mock::given(method("GET")).and(path("/integration/atomic/entities"))
+            .and(query_param("user_id", "TestOwner")).and(query_param("soul_id", "TestSoul"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"entities":[
+                entity("entity:e1","Drift","vessel",vec!["North Wind"],false),
+                entity("entity:e2","Drift","place",vec![],false),
+                entity("entity:e3","Drift","vessel",vec![],true)
+            ]}))).expect(3).mount(&server).await;
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("entities.db")).unwrap();
+        let config = MemuToolConfig { base_url: server.uri(), user_id:"TestOwner".into(), soul_id:"TestSoul".into() };
+        let mut session = ChatToolSession::new(core.storage.clone(), "test".into(), vec![], HashMap::new(),
+            Some(config), None, None, None, Arc::new(|_| {}));
+        let both = session.execute("names", "search_entities", json!({"query":"  dRiFt "})).await.unwrap();
+        assert!(!both.is_error && both.content.contains("Drift (vessel)") && both.content.contains("Drift (place)"));
+        assert!(!both.content.contains("entity:e3"));
+        assert_eq!(session.citations.iter().map(|c| c.atom_id.as_str()).collect::<Vec<_>>(), ["entity:e1","entity:e2"]);
+        let alias = session.execute("alias", "search_entities", json!({"query":"north wind"})).await.unwrap();
+        assert!(alias.content.contains("entity:e1") && !alias.content.contains("entity:e2"));
+        let none = session.execute("none", "search_entities", json!({"query":"Lighthouse"})).await.unwrap();
+        assert!(!none.is_error && none.content == "No matching entities.");
+        let blank = session.execute("blank", "search_entities", json!({"query":"  "})).await.unwrap();
+        assert!(blank.is_error);
     }
 
     #[test]
