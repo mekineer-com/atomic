@@ -259,19 +259,19 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
             "day":{"type":"string","description":"For an episode, the day it happened (YYYY-MM-DD), if known."}
         }, "required":["content","memory_type"], "additionalProperties":false});
         let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
-        edit.description.push_str(" Read the record with get_atom before editing and copy its updated_at for a memory or summaries_revision for a dossier. If the record changed, read it again and reconsider the edit.");
+        edit.description.push_str(" Use the latest receipt for this record. If the record changed, reread it with get_atom and reconsider the edit.");
         edit.parameters["properties"]["updated_at"] =
-            json!({"type":"string","description":"Required for a memory: copy updated_at from get_atom"});
-        edit.parameters["properties"]["summaries_revision"] =
-            json!({"type":"integer","description":"Required for a dossier: copy summaries_revision from get_atom"});
+            json!({"type":"string","description":"Required for a memory: copy updated_at from get_atom or a successful edit_atom for this memory."});
+        edit.parameters["properties"]["dossier_version"] =
+            json!({"type":"string","description":"Required for a dossier: copy dossier_version from get_atom, edit_atom, or file_memory for this dossier."});
         tools.push(ToolDefinition::new(
             "file_memory",
-            "Attach an active memory to a dossier as a member, without changing its prose. Read the dossier with get_atom first. Anchor membership is managed by consolidation.",
+            "Attach an active memory to a dossier without changing its prose. Returns the saved dossier_version. Anchor membership is managed by consolidation.",
             json!({"type":"object", "properties":{
                 "atom_id":{"type":"string","description":"The [M#] of the memory to file"},
                 "category_id":{"type":"string","description":"The category: ID of the dossier"},
-                "summaries_revision":{"type":"integer","description":"Copy summaries_revision from the dossier you read"}
-            },"required":["atom_id","category_id","summaries_revision"]}),
+                "dossier_version":{"type":"string","description":"Copy dossier_version from get_atom, edit_atom, or file_memory for this dossier."}
+            },"required":["atom_id","category_id","dossier_version"]}),
         ));
         tools.push(ToolDefinition::new(
             "delete_memory",
@@ -518,9 +518,6 @@ struct MemuNode {
     #[serde(default)]
     label: String,
     #[serde(default)]
-    description: String,
-    summaries_revision: Option<i64>,
-    #[serde(default)]
     summary: String,
     memory_ref: Option<i64>,
     #[serde(default)]
@@ -573,6 +570,11 @@ impl MemuNode {
     fn successor_handles(&self) -> Vec<&str> {
         self.successor_ids.iter().map(|id| self.successor_refs.get(id).unwrap_or(id).as_str()).collect()
     }
+}
+
+fn dossier_version(id: &str, updated_at: Option<&str>) -> Option<String> {
+    let updated_at = updated_at.filter(|stamp| !stamp.is_empty())?;
+    id.starts_with("category:").then(|| format!("{id}@{updated_at}"))
 }
 
 fn is_memu_id(atom_id: &str) -> bool {
@@ -638,8 +640,8 @@ fn render_memu_node(node: &MemuNode) -> String {
     if node.memory_ref.is_none() {
         lines.push(format!("id: {}", node.id));
     }
-    if let Some(revision) = node.summaries_revision {
-        lines.push(format!("summaries_revision: {revision}"));
+    if let Some(version) = dossier_version(&node.id, node.updated_at.as_deref()) {
+        lines.push(format!("dossier_version: {version}"));
     }
     if let Some(reference) = node.memory_ref {
         lines.push(format!("Memory: [M{reference}]"));
@@ -1172,9 +1174,10 @@ impl MemuNode {
         Ok(())
     }
 
-    fn require_dossier_version(&self, seen: Option<i64>) -> Result<i64, EditAtomError> {
-        seen.filter(|revision| self.summaries_revision == Some(*revision))
-            .ok_or_else(|| EditAtomError::Failed("Dossier changed or its summaries_revision is missing. Read it again with get_atom.".into()))
+    fn require_dossier_version<'a>(&self, seen: Option<&'a str>) -> Result<&'a str, EditAtomError> {
+        let expected = dossier_version(&self.id, self.updated_at.as_deref());
+        seen.filter(|version| expected.as_deref() == Some(*version))
+            .ok_or_else(|| EditAtomError::Failed("Dossier changed or its dossier_version is missing or does not match. Read it with get_atom before changing it.".into()))
     }
 }
 
@@ -1260,31 +1263,41 @@ async fn create_chat_memory(
 
 async fn execute_file_memory(
     args: &serde_json::Value, config: &MemuToolConfig, on_event: &ChatEventCallback,
-) -> Result<(), EditAtomError> {
+) -> Result<Option<String>, EditAtomError> {
     let category = args["category_id"].as_str().filter(|id| id.starts_with("category:"))
         .ok_or_else(|| "A category: ID is required".to_string())?;
-    let dossier = fetch_memu_node(config, category).await?
-        .ok_or_else(|| "Dossier not found".to_string())?;
-    let revision = dossier.require_dossier_version(args["summaries_revision"].as_i64())?;
+    let version = args["dossier_version"].as_str().filter(|version| !version.is_empty())
+        .ok_or_else(|| "Copy dossier_version from get_atom before filing.".to_string())?;
     let memory = resolve_tool_atom_id(Some(config), args["atom_id"].as_str().unwrap_or("")).await?;
     if !memory.starts_with("memory:") { return Err("Use the [M#] of the memory to file.".to_string().into()); }
     let url = memu_tool_url(config, &["category", category, "memory", &memory])?;
     let request = reqwest::Client::new().put(url).timeout(Duration::from_secs(30))
         .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
-        .json(&json!({"summaries_revision":revision, "displayed_summary":dossier.summary,
-            "displayed_title":dossier.label, "displayed_description":dossier.description}));
+        .json(&json!({"dossier_version":version}));
     let response = send_memory_mutation(request, "file_memory").await?;
     match response.json::<serde_json::Value>().await {
-        Ok(node) if node["id"] == category => on_event(ChatEvent::MemuCommitted {
-            change: MemuCommittedChange::Updated {
-                node, previous_summary: None, memory_id: Some(memory),
-            },
-            user_id: config.user_id.clone(),
-            soul_id: config.soul_id.clone(),
-        }),
-        _ => tracing::warn!("Memory filed but live update unavailable"),
+        Ok(node) if node["id"] == category => {
+            let version = dossier_version(category, node["updated_at"].as_str());
+            on_event(ChatEvent::MemuCommitted {
+                change: MemuCommittedChange::Updated {
+                    node, previous_summary: None, memory_id: Some(memory),
+                },
+                user_id: config.user_id.clone(),
+                soul_id: config.soul_id.clone(),
+            });
+            Ok(version)
+        }
+        _ => {
+            tracing::warn!("Memory filed but live update unavailable");
+            Ok(None)
+        }
     }
-    Ok(())
+}
+
+struct EditAtomResult {
+    atom: AtomWithTags,
+    memory_ref: Option<i64>,
+    saved_updated_at: Option<String>,
 }
 
 async fn execute_edit_atom(
@@ -1295,7 +1308,7 @@ async fn execute_edit_atom(
     on_embedding_event: Arc<dyn Fn(EmbeddingEvent) + Send + Sync + 'static>,
     memu_tool_config: Option<&MemuToolConfig>,
     on_event: &ChatEventCallback,
-) -> Result<Option<(AtomWithTags, Option<i64>)>, EditAtomError> {
+) -> Result<Option<EditAtomResult>, EditAtomError> {
     let atom_id = tool_args["atom_id"].as_str().unwrap_or("");
     if let Some(config) = memu_tool_config {
         if !is_memu_id(atom_id) {
@@ -1315,12 +1328,16 @@ async fn execute_edit_atom(
         if existing.historical {
             return Err("This is an older, read-only version of the memory.".to_string().into());
         }
-        let endpoint = if atom_id.starts_with("memory:") {
+        let dossier_version_seen = if atom_id.starts_with("memory:") {
             existing.require_memory_version(tool_args["updated_at"].as_str().unwrap_or(""))?;
-            "memory"
+            None
         } else {
-            existing.require_dossier_version(tool_args["summaries_revision"].as_i64())?;
+            Some(existing.require_dossier_version(tool_args["dossier_version"].as_str())?)
+        };
+        let endpoint = if dossier_version_seen.is_some() {
             "category"
+        } else {
+            "memory"
         };
         let edits: Vec<AtomEditOperation> = serde_json::from_value(
             tool_args
@@ -1341,16 +1358,15 @@ async fn execute_edit_atom(
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| format!("memU client failed: {e}"))?;
-        // This snapshot matched the tool's read token; memU rechecks it at write time.
+        // MCP rechecks the dossier receipt or the memory's before-text at write time.
         let mut payload = json!({
             "summary": summary.trim(),
-            "displayed_summary": existing.summary,
             "edited_by": "atomic:agent",
         });
-        if endpoint == "category" {
-            payload["summaries_revision"] = tool_args["summaries_revision"].clone();
-            payload["displayed_title"] = json!(existing.label);
-            payload["displayed_description"] = json!(existing.description);
+        if let Some(version) = dossier_version_seen {
+            payload["dossier_version"] = json!(version);
+        } else {
+            payload["displayed_summary"] = json!(existing.summary);
         }
         let response = client
             .patch(format!("{}/{}/{}", config.base_url, endpoint, atom_id))
@@ -1382,7 +1398,8 @@ async fn execute_edit_atom(
                 EditAtomError::Failed(message)
             });
         }
-        // A missed notification must not turn a committed edit into a retry.
+        // A missed receipt or notification must not turn a committed edit into a retry.
+        let mut saved_updated_at = None;
         let mut result_summary = if endpoint == "memory" {
             summary.trim().to_string()
         } else {
@@ -1392,6 +1409,7 @@ async fn execute_edit_atom(
             Ok(node) if node["id"] == atom_id
                 && (endpoint == "category" || node["summary"] == summary.trim()) =>
             {
+                saved_updated_at = parse_optional_string_arg(&node, "updated_at");
                 if let Some(saved_summary) = node["summary"].as_str() {
                     result_summary = saved_summary.to_string();
                 }
@@ -1405,12 +1423,15 @@ async fn execute_edit_atom(
                     soul_id: config.soul_id.clone(),
                 });
             }
-            Ok(_) => tracing::debug!("Record changed again before the edit response"),
+            Ok(_) => tracing::debug!("Edit saved but response did not match the edited record"),
             Err(e) => tracing::warn!("Edit saved but live update unavailable: {e}"),
         }
         existing.summary = result_summary;
-        let reference = existing.memory_ref;
-        return Ok(Some((memu_node_to_atom(existing), reference)));
+        return Ok(Some(EditAtomResult {
+            memory_ref: existing.memory_ref,
+            atom: memu_node_to_atom(existing),
+            saved_updated_at,
+        }));
     }
 
     let Some(existing) = storage
@@ -1460,7 +1481,7 @@ async fn execute_edit_atom(
         on_embedding_event,
     );
 
-    Ok(Some((atom, None)))
+    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None }))
 }
 
 // ==================== System Prompt ====================
@@ -2737,7 +2758,7 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some((atom, reference))) => {
+                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at })) => {
                         if self.memu_tool_config.is_none() {
                             (self.on_event)(ChatEvent::AtomUpdated {
                                 conversation_id: self.conversation_id.clone(),
@@ -2748,20 +2769,33 @@ impl ChatToolSession {
                             atom.atom.id.clone(),
                             None,
                             atom.atom.snippet.chars().take(200).collect(),
-                            reference,
+                            memory_ref,
                         );
-                        let marker = citation_marker(index, reference);
-                        let result = if reference.is_some() {
-                            json!({"atom_id":marker, "title":atom.atom.title, "snippet":atom.atom.snippet}).to_string()
+                        let marker = citation_marker(index, memory_ref);
+                        let mut result = json!({
+                            "atom_id": if memory_ref.is_some() { &marker } else { &atom.atom.id },
+                            "title": atom.atom.title,
+                            "snippet": atom.atom.snippet,
+                        });
+                        if memory_ref.is_none() {
+                            result["reference"] = json!(format!("[[{}]]", atom.atom.id));
+                            result["citation"] = json!(marker);
+                        }
+                        if self.memu_tool_config.is_some() {
+                            if let Some(updated_at) = saved_updated_at {
+                                if let Some(version) = dossier_version(&atom.atom.id, Some(&updated_at)) {
+                                    result["dossier_version"] = json!(version);
+                                } else {
+                                    result["updated_at"] = json!(updated_at);
+                                }
+                            } else {
+                                result["message"] = json!("Edit saved, but the receipt is unavailable. Read with get_atom before changing it again. Do not repeat this edit.");
+                            }
+                        }
+                        let result = if memory_ref.is_some() {
+                            result.to_string()
                         } else {
-                            serde_json::to_string_pretty(&json!({
-                                "atom_id": atom.atom.id,
-                                "title": atom.atom.title,
-                                "snippet": atom.atom.snippet,
-                                "reference": format!("[[{}]]", atom.atom.id),
-                                "citation": marker,
-                            }))
-                            .unwrap_or_else(|_| atom.atom.id)
+                            serde_json::to_string_pretty(&result).unwrap_or_else(|_| atom.atom.id)
                         };
                         (result, 1, false)
                     }
@@ -2779,8 +2813,12 @@ impl ChatToolSession {
             }
             "file_memory" => {
                 match execute_file_memory(&tool_args, self.memu_tool_config.as_ref().expect("integrated tool"), &self.on_event).await {
-                    Ok(()) => {
-                        (format!("Filed {} under {}", tool_args["atom_id"], tool_args["category_id"]), 1, false)
+                    Ok(version) => {
+                        let receipt = match version {
+                            Some(version) => format!("dossier_version: {version}"),
+                            None => "Receipt unavailable. Read the dossier with get_atom before changing it again. Do not repeat this filing.".into(),
+                        };
+                        (format!("Filed {} under {}\n{receipt}", tool_args["atom_id"], tool_args["category_id"]), 1, false)
                     }
                     Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
                     Err(EditAtomError::OutcomeUnknown(error)) => {
@@ -4004,9 +4042,11 @@ mod tests {
             ))
             .respond_with(move |_: &wiremock::Request| {
                 if first_patch.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    ResponseTemplate::new(200).set_body_json(json!({"id":"memory:fictional","summary":"Base text\naddition"}))
+                    ResponseTemplate::new(200).set_body_json(json!({"id":"memory:fictional","summary":"Base text\naddition",
+                        "updated_at":"2026-01-01T00:00:02+00:00"}))
                 } else {
-                    ResponseTemplate::new(200).set_body_string("Unusable optional response body")
+                    ResponseTemplate::new(200).set_body_json(json!({"id":"memory:fictional","summary":"Different text",
+                        "updated_at":"2026-01-01T00:00:03Z"}))
                 }
             })
             .expect(2)
@@ -4055,6 +4095,8 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].status, "complete");
         let output = saved_tool_output(&turn.tool_calls[0]).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(receipt["updated_at"], "2026-01-01T00:00:02+00:00");
         core.fail_chat_turn(cid, &user.id, "Fictional model failure", false, None)
             .await
             .unwrap();
@@ -4101,6 +4143,11 @@ mod tests {
             .execute_saved_chat_turn(cid, &again.id, |_| {}, settings, scope)
             .await
             .unwrap();
+        assert_eq!(result.tool_calls[0].status, "complete");
+        let output_without_receipt = saved_tool_output(&result.tool_calls[0]).unwrap();
+        let no_receipt: serde_json::Value = serde_json::from_str(&output_without_receipt).unwrap();
+        assert!(no_receipt.get("updated_at").is_none());
+        assert!(no_receipt["message"].as_str().unwrap().contains("Do not repeat"));
         assert_eq!(result.citations[0].citation_index, 1);
         let saved = core.get_conversation(cid).await.unwrap().unwrap();
         assert!(
@@ -4137,6 +4184,7 @@ mod tests {
                 .any(|tool| tool["function"]["name"] == "get_current_page_context")
         );
         assert_eq!(replay.last().unwrap()["content"], output);
+        assert_eq!(requests[5]["messages"].as_array().unwrap().last().unwrap()["content"], output_without_receipt);
         for pair in replay
             .windows(2)
             .filter(|pair| pair[0]["tool_calls"].is_array())
@@ -4148,6 +4196,8 @@ mod tests {
 
     const M42_ID: &str = "memory:12345678-1234-4234-8234-123456789abc";
     const M42_UPDATED_AT: &str = "2026-01-01T00:00:02Z";
+    const C1_UPDATED_AT: &str = "2026-01-01T00:00:02.123456+00:00";
+    const C1_VERSION: &str = "category:c1@2026-01-01T00:00:02.123456+00:00";
 
     fn scoped_m42_lookup() -> wiremock::MockBuilder {
         use wiremock::matchers::{method, path, query_param};
@@ -4163,37 +4213,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filing_uses_the_reviewed_dossier_and_sitting_scope() {
+    async fn native_chat_chains_filing_into_a_dossier_edit() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("file-memory.db")).unwrap();
+        let conv = core.create_conversation(&[], None, Some(("TestOwner", "TestSoul"))).await.unwrap();
+        let cid = &conv.conversation.id;
+        let user = core.save_message(cid, "user", "File the memory and edit the dossier").await.unwrap();
         let server = MockServer::start().await;
         let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        let dossier = Arc::new(Mutex::new(json!({
+            "id":"category:c1", "summary":"Notes", "summaries_revision":30, "updated_at":C1_UPDATED_AT
+        })));
+        let current = Arc::clone(&dossier);
         Mock::given(method("GET")).and(path("/memory/category:c1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "id":"category:c1", "label":"Field notes", "description":"Observations", "summary":"Notes", "summaries_revision":3
-            }))).expect(2).mount(&server).await;
+            .respond_with(move |_: &wiremock::Request| ResponseTemplate::new(200)
+                .set_body_json(current.lock().unwrap().clone()))
+            .expect(2).mount(&server).await;
         scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
-            .expect(1).mount(&server).await;
+            .expect(2).mount(&server).await;
         Mock::given(method("PUT")).and(path(format!("/category/category:c1/memory/{M42_ID}")))
             .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
-            .and(body_json(json!({"displayed_title":"Field notes","displayed_description":"Observations",
-                "displayed_summary":"Notes","summaries_revision":3})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"category:c1","summaries_revision":4,"pending":false,
-                "summary":"Notes","approved_summary":"Notes","description":"Observations","approved_description":"Observations"})))
+            .and(body_json(json!({"dossier_version":C1_VERSION})))
+            .respond_with(move |_: &wiremock::Request| {
+                let mut node = dossier.lock().unwrap();
+                *node = json!({"id":"category:c1","summaries_revision":32,"pending":false,
+                    "summary":"Notes","updated_at":"2026-01-01T00:00:03.123456+00:00"});
+                ResponseTemplate::new(200).set_body_json(node.clone())
+            })
             .expect(1).mount(&server).await;
-        let mut args = json!({"category_id":"category:c1","atom_id":"[M42]","summaries_revision":2});
+        Mock::given(method("PATCH")).and(path("/category/category:c1"))
+            .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
+            .and(body_json(json!({"summary":"New notes","edited_by":"atomic:agent",
+                "dossier_version":"category:c1@2026-01-01T00:00:03.123456+00:00"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"category:c1",
+                "summary":"New notes","updated_at":"2026-01-01T00:00:04.123456+00:00"})))
+            .expect(1).mount(&server).await;
+        let c2_version = "category:c2@2026-01-01T00:00:05Z";
+        Mock::given(method("PUT")).and(path(format!("/category/category:c2/memory/{M42_ID}")))
+            .and(body_json(json!({"dossier_version":c2_version})))
+            .respond_with(ResponseTemplate::new(204)).expect(1).mount(&server).await;
         let (tx, rx) = std::sync::mpsc::channel();
-        let on_event: ChatEventCallback = Arc::new(move |event| tx.send(event).unwrap());
-        assert!(matches!(execute_file_memory(&args, &config, &on_event).await, Err(EditAtomError::Failed(e)) if e.contains("changed")));
-        assert!(server.received_requests().await.unwrap().iter().all(|request| request.method.as_str() == "GET"));
-        assert!(rx.try_recv().is_err());
-        args["summaries_revision"] = json!(3);
-        execute_file_memory(&args, &config, &on_event).await.unwrap();
+        let mut session = core.chat_tool_session(cid, &user.id, HashMap::new(), config.clone(), None, None,
+            move |event| { if matches!(&event, ChatEvent::MemuCommitted { .. }) { tx.send(event).unwrap(); } },
+        ).await.unwrap();
+        let receipt = |content: &str| content.lines().find_map(|line| line.strip_prefix("dossier_version: ")).unwrap().to_string();
+        let read = session.execute("read", "get_atom", json!({"atom_id":"category:c1"})).await.unwrap();
+        assert!(!read.is_error && !read.content.contains("summaries_revision"));
+        let version = receipt(&read.content);
+        assert_eq!(version, C1_VERSION);
+        let filed = session.execute("file", "file_memory", json!({
+            "category_id":"category:c1","atom_id":"[M42]","dossier_version":version
+        })).await.unwrap();
+        assert!(!filed.is_error, "{}", filed.content);
         assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
             change: MemuCommittedChange::Updated { node, memory_id: Some(memory_id), previous_summary: None },
             user_id, soul_id,
-        } if node["id"] == "category:c1" && node["summaries_revision"] == 4
+        } if node["id"] == "category:c1" && node["summaries_revision"] == 32
             && memory_id == M42_ID && user_id == "TestOwner" && soul_id == "TestSoul"));
+        let edit = session.execute("edit", "edit_atom", json!({
+            "atom_id":"category:c1","dossier_version":receipt(&filed.content),
+            "edits":[{"operation":"replace_all","content":"New notes"}]
+        })).await.unwrap();
+        assert!(!edit.is_error, "{}", edit.content);
+        let saved: serde_json::Value = serde_json::from_str(&edit.content).unwrap();
+        assert_eq!(saved["dossier_version"], "category:c1@2026-01-01T00:00:04.123456+00:00");
+        assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::Updated { memory_id: None, .. }, ..
+        }));
+        let args = json!({"category_id":"category:c2","atom_id":"[M42]","dossier_version":c2_version});
+        let filed = session.execute("file-c2", "file_memory", args.clone()).await.unwrap();
+        assert!(!filed.is_error && filed.content.contains("Do not repeat this filing."));
+        drop(session);
+        let mut resumed = core.chat_tool_session(cid, &user.id, HashMap::new(), config, None, None, |_| {})
+            .await.unwrap();
+        let replay = resumed.execute("resume-file-c2", "file_memory", args).await.unwrap();
+        assert!(!replay.is_error);
+        assert_eq!(replay.content, filed.content);
         assert!(rx.try_recv().is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 7);
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -4321,11 +4421,6 @@ mod tests {
             scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(node))
                 .expect(match case { "malformed marker" => 0, "historical" => 2, _ => 3 })
                 .mount(&server).await;
-            Mock::given(method("GET")).and(path("/memory/category:c1"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "id":"category:c1","summary":"Fictional dossier","summaries_revision":3
-                }))).mount(&server).await;
-
             for tool in ["edit_atom", "file_memory", "delete_memory"] {
                 if case == "historical" && tool == "file_memory" {
                     continue;
@@ -4333,14 +4428,14 @@ mod tests {
                 let args = match tool {
                     "edit_atom" => json!({"atom_id":marker,"updated_at":M42_UPDATED_AT,
                         "edits":[{"operation":"replace_all","content":"Rejected edit"}]}),
-                    "file_memory" => json!({"atom_id":marker,"category_id":"category:c1","summaries_revision":3}),
+                    "file_memory" => json!({"atom_id":marker,"category_id":"category:c1","dossier_version":C1_VERSION}),
                     _ => json!({"atom_id":marker,"updated_at":M42_UPDATED_AT}),
                 };
                 let result = session.execute(&format!("{case}-{tool}"), tool, args).await.unwrap();
                 assert!(result.is_error, "{case}: {tool} accepted {marker}");
             }
             assert!(server.received_requests().await.unwrap().iter().all(|request|
-                request.method.as_str() == "GET" && (marker == "[M42]" || request.url.path() == "/memory/category:c1")),
+                request.method.as_str() == "GET" && marker == "[M42]"),
                 "{case}: an invalid or historical target reached a write or an unexpected lookup");
             assert_eq!(events.lock().unwrap().len(), 3, "{case}: unexpected event");
             server.verify().await;
@@ -4402,13 +4497,12 @@ mod tests {
         Mock::given(method("GET")).and(path("/memory/category:fictional"))
             .respond_with(move |_: &wiremock::Request| ResponseTemplate::new(200).set_body_json(json!({
                 "id":"category:fictional", "label":"Fictional dossier", "description":"A fictional description",
-                "summary":read_summary.lock().unwrap().clone(), "summaries_revision":7
+                "summary":read_summary.lock().unwrap().clone(), "updated_at":C1_UPDATED_AT
             }))).expect(1).mount(&server).await;
         let written_summary = Arc::clone(&summary);
         Mock::given(method("PATCH")).and(path("/category/category:fictional"))
-            .and(body_json(json!({"summary":"Base text\naddition", "displayed_summary":"Base text",
-                "displayed_title":"Fictional dossier", "displayed_description":"A fictional description",
-                "summaries_revision":7, "edited_by":"atomic:agent"})))
+            .and(body_json(json!({"summary":"Base text\naddition",
+                "dossier_version":format!("category:fictional@{C1_UPDATED_AT}"), "edited_by":"atomic:agent"})))
             .respond_with(move |request: &wiremock::Request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 *written_summary.lock().unwrap() = body["summary"].as_str().unwrap().to_string();
@@ -4433,7 +4527,7 @@ mod tests {
             .bind_user_turn(&user.id, None, vec![], vec![], vec![], false)
             .await
             .unwrap();
-        let args = json!({"atom_id":"category:fictional", "summaries_revision":7,
+        let args = json!({"atom_id":"category:fictional", "dossier_version":format!("category:fictional@{C1_UPDATED_AT}"),
             "edits":[{"operation":"append", "text":"\naddition"}]});
         assert!(
             tools
@@ -6930,8 +7024,12 @@ mod tests {
         for integrated in [false, true] {
             let edit = get_tools(integrated).into_iter().find(|tool| tool.name == "edit_atom").unwrap();
             assert_eq!(edit.parameters["required"], json!(["atom_id", "edits"]));
-            for field in ["updated_at", "summaries_revision"] {
+            assert!(edit.parameters["properties"].get("summaries_revision").is_none());
+            for field in ["updated_at", "dossier_version"] {
                 assert_eq!(edit.parameters["properties"].get(field).is_some(), integrated);
+                if integrated {
+                    assert_eq!(edit.parameters["properties"][field]["type"], "string");
+                }
             }
         }
     }
@@ -6956,17 +7054,16 @@ mod tests {
         Mock::given(method("GET")).and(path("/memory/category:c1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id":"category:c1", "kind":"category", "summary":"Owner saved text",
-                "label":"Field notes", "description":"Observations", "summaries_revision":2,
+                "label":"Field notes", "summaries_revision":200, "updated_at":C1_UPDATED_AT,
                 "members":[
                     {"id":"memory:m1","memory_ref":"[M42]","status":"Active","cited":true,"summary":"Filed text"},
                     {"id":"memory:m2","memory_ref":null,"status":"Inactive","cited":false,"summary":"Older text"}
                 ]
-            }))).expect(4).mount(&server).await;
-        let saved = json!({"id":"category:c1", "summary":"## unlabeled\nNew prose", "summaries_revision":3, "pending":true});
+            }))).expect(5).mount(&server).await;
+        let saved = json!({"id":"category:c1", "summary":"## unlabeled\nNew prose",
+            "updated_at":"2026-01-01T00:00:03+00:00", "summaries_revision":201, "pending":true});
         Mock::given(method("PATCH")).and(path("/category/category:c1"))
-            .and(body_json(json!({"summary":"New prose", "displayed_summary":"Owner saved text",
-                "displayed_title":"Field notes", "displayed_description":"Observations",
-                "summaries_revision":2, "edited_by":"atomic:agent"})))
+            .and(body_json(json!({"summary":"New prose", "dossier_version":C1_VERSION, "edited_by":"atomic:agent"})))
             .respond_with(ResponseTemplate::new(200).set_body_json(saved.clone()))
             .expect(1).mount(&server).await;
 
@@ -6987,22 +7084,26 @@ mod tests {
         assert!(matches!(edit(&memory).await, Err(EditAtomError::Failed(e)) if e.contains("updated_at")));
         assert!(server.received_requests().await.unwrap().iter().all(|request| request.method.as_str() == "GET"));
         let mut dossier = json!({"atom_id":"category:c1", "edits":edits});
-        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("summaries_revision")));
-        dossier["summaries_revision"] = json!(1);
-        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("summaries_revision")));
+        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("dossier_version")));
+        dossier["dossier_version"] = json!("category:c1@2026-01-01T00:00:01Z");
+        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("dossier_version")));
+        dossier["dossier_version"] = json!(format!("category:c2@{C1_UPDATED_AT}"));
+        assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("dossier_version")));
+        assert!(server.received_requests().await.unwrap().iter().all(|request| request.method.as_str() == "GET"));
 
-        let (_, members, _) = execute_get_atom(&core.storage, "category:c1", 7, 3, &[], Some(&config))
+        let (_, members, _) = execute_get_atom(&core.storage, "category:c1", 8, 3, &[], Some(&config))
             .await.unwrap().unwrap();
-        assert!(members.contains("Call get_atom again with offset=10"));
+        assert!(members.contains("Call get_atom again with offset=11"));
         assert!(members.contains("[M42] | Active | cited\nFiled text"));
         assert!(!members.contains("memory:m1"));
         assert!(members.contains("memory:m2 | Inactive | not cited"));
         assert!(!members.contains("Older text"));
 
-        dossier["summaries_revision"] = json!(2);
-        let Ok(Some((result, _))) = edit(&dossier).await else { panic!("Dossier edit failed") };
-        assert_eq!(result.atom.snippet, "## unlabeled\nNew prose");
+        dossier["dossier_version"] = json!(C1_VERSION);
+        let result = edit(&dossier).await.unwrap().unwrap();
+        assert_eq!(result.atom.atom.snippet, "## unlabeled\nNew prose");
         assert_eq!(*events.lock().unwrap(), vec![saved]);
+        server.verify().await;
     }
 
     #[test]
@@ -7011,8 +7112,6 @@ mod tests {
             id: "memory:m1".to_string(),
             kind: "memory".to_string(),
             label: "Memory".to_string(),
-            description: String::new(),
-            summaries_revision: None,
             summary: "Summary".to_string(),
             memory_ref: Some(42),
             historical: true,

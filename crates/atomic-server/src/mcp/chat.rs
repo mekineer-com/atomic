@@ -563,6 +563,15 @@ mod tests {
         for field in ["content", "source_role", "day"] {
             assert_eq!(create["properties"][field]["type"], "string");
         }
+        for name in ["edit_atom", "file_memory"] {
+            let schema = &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+            assert_eq!(schema["properties"]["dossier_version"]["type"], "string");
+            assert!(schema["properties"].get("summaries_revision").is_none());
+            assert_eq!(
+                schema["required"].as_array().unwrap().contains(&json!("dossier_version")),
+                name == "file_memory",
+            );
+        }
         assert_eq!(
             tools
                 .iter()
