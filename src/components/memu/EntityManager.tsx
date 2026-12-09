@@ -92,7 +92,7 @@ function useEntityList(setError: (error: string | null) => void) {
       pending.current?.push(entity);
       setEntities(current => current.some(e => e.id === entity.id) ? current : [...current, entity]);
     });
-    loadEntities().catch(err => setError(String(err)));
+    loadEntities().catch(err => setError(err instanceof Error ? err.message : String(err)));
     return () => { pending.current = null; unsubscribe(); };
   }, [loadEntities, setError]);
   return { entities, loadEntities };

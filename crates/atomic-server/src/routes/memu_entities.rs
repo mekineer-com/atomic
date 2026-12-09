@@ -1,5 +1,5 @@
-use crate::routes::memu_proxy::{client, memu_json, memu_url, scope_query, session};
-use crate::routes::memu_reviews::updated_atom_response;
+use crate::routes::memu_proxy::{atom_from_node, client, memu_json, memu_url, scope_query, session};
+use crate::routes::memu_reviews::broadcast_commit;
 use crate::state::AppState;
 use actix_web::{web, HttpRequest, HttpResponse};
 use serde_json::{json, Value};
@@ -298,7 +298,11 @@ async fn set_memory_entity(
     }
     .query(&scope_query(&config));
     match memu_json(request, "memU entity assignment").await {
-        Ok(body) => updated_atom_response(&state, body, &config),
+        Ok(body) => {
+            let atom = atom_from_node(&body);
+            broadcast_commit(&state, &config, atomic_core::agent::MemuCommittedChange::MentionChanged { node: body });
+            HttpResponse::Ok().json(atom)
+        }
         Err(response) => response,
     }
 }

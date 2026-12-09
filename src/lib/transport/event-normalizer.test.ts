@@ -38,6 +38,13 @@ describe('normalizeServerEvent', () => {
     });
   });
 
+  it('delivers the created entity to open pickers', () => {
+    const entity = { id: 'e1', atom_id: 'entity:e1', name: 'Drift' };
+    expect(normalizeServerEvent({ type: 'MemuEntityCreated', entity })).toEqual({
+      event: 'memu-entity-created', payload: entity,
+    });
+  });
+
   it.each([
     { approved_at: '2026-07-05T00:00:00Z' },
     { approved_at: null, previous_summary: 'Before' },

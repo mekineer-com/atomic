@@ -217,6 +217,7 @@ interface AtomsStore {
   // consumers distinguish "truly empty" from "haven't loaded yet" without
   // flashing empty-state UI during cold start.
   initialLoadComplete: boolean;
+  membershipRevisions: ReadonlyMap<string, number>;
 
   // Search state
   searchMode: SearchMode;
@@ -394,6 +395,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
   nextCursor: null,
   nextCursorId: null,
   initialLoadComplete: false,
+  membershipRevisions: new Map(),
 
   // Search state
   searchMode: 'hybrid' as SearchMode,
@@ -735,15 +737,21 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
     const activeIds = new Set(category.members.filter(member => member.status === 'Active').map(member => member.id));
     const attached = activeIds.has(id);
     const tag = { id: category.id, name: category.label, created_at: category.created_at, parent_id: null };
+    const identity = currentIdentity();
+    const key = JSON.stringify([identity?.userId, identity?.soulId, category.id]);
     const updateTag = <T extends AtomSummary>(row: T): T => {
-      if (row.id !== id) return row;
+      if (!row.id.startsWith('memory:')) return row;
+      const existing = row.tags.find(tag => tag.id === category.id);
+      const member = activeIds.has(row.id);
+      if (member ? existing?.name === tag.name : !existing) return row;
       const tags = row.tags.filter(existing => existing.id !== tag.id);
-      if (attached) tags.push(tag);
+      if (member) tags.push(tag);
       return { ...row, tags };
     };
     set(state => {
       const prior = state.atoms.find(row => row.id === category.id);
-      if (prior && (prior.summaries_revision ?? 0) > summaries_revision) return state;
+      if ((state.membershipRevisions.get(key) ?? -1) >= summaries_revision
+        || (prior?.summaries_revision ?? 0) > summaries_revision) return state;
       const filtered = state.initialLoadComplete && state.currentTagFilter != null
         && state.currentTagFilter.replace(/^category:/, '') === category.id.replace(/^category:/, '');
       const atoms = (filtered ? state.atoms.filter(row => !row.id.startsWith('memory:') || activeIds.has(row.id))
@@ -755,6 +763,8 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
         || (state.nextCursorId?.startsWith('memory:') && !activeIds.has(state.nextCursorId))))
         || (state.nextCursorId === category.id && state.nextCursor !== category.updated_at);
       return {
+        // A complete membership snapshot also covers events for other members of this dossier.
+        membershipRevisions: new Map(state.membershipRevisions).set(key, summaries_revision),
         atoms, totalCount, currentOffset: atoms.length, hasMore: atoms.length < totalCount,
         semanticSearchResults: state.semanticSearchResults?.map(updateTag) ?? null,
         ...(rewind && { nextCursor: null, nextCursorId: null }),
@@ -932,6 +942,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
     nextCursor: null,
     nextCursorId: null,
     initialLoadComplete: false,
+    membershipRevisions: new Map(),
     searchMode: 'hybrid',
     semanticSearchQuery: '',
     semanticSearchResults: null,

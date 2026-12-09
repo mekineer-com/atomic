@@ -24,6 +24,79 @@ afterEach(() => {
 });
 
 describe('PendingReviewPanel', () => {
+  it.each(['dirty', 'late', 'late while dirty'] as const)('keeps current wording after a mention notification (%s)', async scenario => {
+    const id = 'memory:atlas';
+    const original = { id, summary: 'Old atlas wording', memory_type: 'knowledge', updated_at: '2026-12-08T10:00:00+00:00' };
+    const onStale = vi.fn();
+    transport.invoke.mockResolvedValue({
+      items: [original],
+      categories: [{ id: 'category:atlas', label: 'Atlas', summary: 'See [M27]',
+        citations: [{ ref: '[M27]', memory_id: 'atlas', summary: original.summary }] }],
+      soul_summaries: [], summaries_revision: 1,
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const publish = (atom: object) => {
+      const event = normalizeServerEvent({ type: 'MemuMemoryEdited', atom })!;
+      transport.listeners.get(event.event)?.(event.payload);
+    };
+    const atom = { id, content: original.summary, updated_at: original.updated_at, approved_at: null,
+      source: 'knowledge', tags: [] };
+    const revised = 'New atlas wording';
+    try {
+      await act(async () => { root.render(<PendingReviewPanel onStale={onStale} />); });
+      if (scenario !== 'dirty') {
+        await act(async () => publish({ ...atom, content: revised, previous_summary: original.summary,
+          updated_at: '2026-12-08T10:00:01+00:00' }));
+      }
+      const draft = container.querySelector<HTMLTextAreaElement>('[aria-label="After"], [aria-label="Memory summary"]')!;
+      if (scenario !== 'late') {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Unsaved atlas draft');
+          draft.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      }
+      await act(async () => publish({ ...atom, mentions_only: true, entity_ids: ['entity:observatory'] }));
+      expect(draft.value).toBe(scenario === 'late' ? revised : 'Unsaved atlas draft');
+      expect(draft.readOnly).toBe(false);
+      expect(onStale).not.toHaveBeenCalled();
+      expect([...container.querySelectorAll('button')].find(button => button.textContent === 'M27')?.title)
+        .toBe(scenario === 'dirty' ? original.summary : revised);
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it.each(['during', 'after'])('ignores a mention on a cited, approved memory %s the reviews read', async delivery => {
+    const snapshot = { items: [], soul_summaries: [], summaries_revision: 1,
+      categories: [{ id: 'category:atlas', label: 'Atlas', summary: 'See [M27]',
+        citations: [{ ref: '[M27]', memory_id: 'atlas', summary: 'Current atlas excerpt' }] }] };
+    let finish!: (value: typeof snapshot) => void;
+    transport.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue(snapshot);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const mention = normalizeServerEvent({ type: 'MemuMemoryEdited', atom: {
+      id: 'memory:atlas', content: 'Older atlas excerpt', approved_at: '2026-12-08T10:00:00+00:00',
+      mentions_only: true,
+    } })!;
+    const publish = () => transport.listeners.get(mention.event)?.(mention.payload);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      await act(async () => {
+        if (delivery === 'during') publish();
+        finish(snapshot);
+      });
+      if (delivery === 'after') await act(async () => publish());
+      expect([...container.querySelectorAll('button')].find(button => button.textContent === 'M27')?.title)
+        .toBe('Current atlas excerpt');
+      expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('list_pending_memu_reviews');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
   it('adds only scoped pending creations, once and with no Before text', async () => {
     sessionStorage.setItem('openalma.user', 'TestOwner');
     sessionStorage.setItem('openalma.soul', 'TestSoul');

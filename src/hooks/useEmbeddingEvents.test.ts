@@ -154,6 +154,56 @@ it('reconciles an edit without reloading the filtered pages', async () => {
   }
 });
 
+it('keeps detached chips out of the list and search after a late filing for an unloaded dossier', async () => {
+  const previous = useAtomsStore.getState();
+  const previousSource = useUIStore.getState().knowledgeSource;
+  vi.spyOn(useTagsStore.getState(), 'fetchTags').mockResolvedValue();
+  const root = createRoot(document.createElement('div'));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  function Subscriber() { useEmbeddingEvents(); return null; }
+  const tag = { id: 'category:atlas', name: 'Atlas', parent_id: null, created_at: '' };
+  const memory: AtomSummary = { id: 'memory:m1', title: 'Fictional atlas', snippet: 'Fictional notes',
+    source: 'knowledge', source_url: null, published_at: null, created_at: '2026-12-01', updated_at: '2026-12-08',
+    embedding_status: 'complete', tagging_status: 'skipped', tags: [tag] };
+  const other = { ...memory, id: 'memory:m2', tags: [] };
+  const publish = (revision: number, attached: boolean) => {
+    const event = normalizeServerEvent({
+      type: 'MemuReviewsChanged', category_id: tag.id, memory_id: memory.id, summaries_revision: revision,
+      category: { id: tag.id, label: tag.name, created_at: tag.created_at,
+        members: [
+          ...(attached ? [{ id: memory.id, status: 'Active' }] : []),
+          ...(revision >= 16 ? [{ id: other.id, status: 'Active' }] : []),
+        ] },
+    })!;
+    handlers.get(event.event)?.(event.payload as Record<string, unknown>);
+  };
+  try {
+    invoke.mockReset().mockResolvedValue({ databases: [] });
+    useUIStore.setState({ knowledgeSource: 'memories' });
+    useAtomsStore.getState().reset();
+    useAtomsStore.setState({ atoms: [memory, other], initialLoadComplete: true, totalCount: 2, semanticSearchResults: [{
+      ...memory, content: '', similarity_score: 1, matching_chunk_content: '', matching_chunk_index: 0,
+    }] });
+    await act(async () => root.render(createElement(Subscriber)));
+    await act(async () => publish(16, false));
+    expect(useAtomsStore.getState().atoms[0].tags).toEqual([]);
+    await act(async () => publish(15, true));
+    expect(useAtomsStore.getState().atoms.map(row => row.tags)).toEqual([[], [tag]]);
+    expect(useAtomsStore.getState().semanticSearchResults?.[0].tags).toEqual([]);
+    await act(async () => publish(17, true));
+    expect(useAtomsStore.getState().atoms[0].tags).toEqual([tag]);
+    useAtomsStore.getState().reset();
+    useAtomsStore.setState({ atoms: [{ ...memory, tags: [] }] });
+    await act(async () => publish(1, true));
+    expect(useAtomsStore.getState().atoms[0].tags).toEqual([tag]);
+  } finally {
+    await act(async () => root.unmount());
+    useAtomsStore.setState(previous);
+    useUIStore.setState({ knowledgeSource: previousSource });
+    vi.restoreAllMocks(); vi.unstubAllGlobals();
+  }
+});
+
 it.each(['detached', 'reused'])('updates chips and rejects a late membership page with a %s cursor', async (cursor) => {
   const previous = useAtomsStore.getState();
   const previousSource = useUIStore.getState().knowledgeSource;

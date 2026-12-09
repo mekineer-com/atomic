@@ -342,8 +342,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
     return () => { disposed = true; unsubscribe(); };
   }, []);
 
-  useEffect(() => getTransport().subscribe<AtomWithTags & { previous_summary?: string }>('atom-updated', (atom) => {
-    if (stale.current || !atom.id.startsWith('memory:')) return;
+  useEffect(() => getTransport().subscribe<AtomWithTags & { previous_summary?: string; mentions_only?: boolean }>('atom-updated', (atom) => {
+    if (stale.current || atom.mentions_only === true || !atom.id.startsWith('memory:')) return;
     reviewEvents.current += 1;
     const id = atom.id;
     const busy = busyReviews.current.has(id);

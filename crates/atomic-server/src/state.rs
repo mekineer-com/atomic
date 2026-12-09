@@ -571,6 +571,11 @@ impl ServerEvent {
             MemuCommittedChange::Created { node } => Self::MemuMemoryCreated {
                 atom: atom_from_node(&node), user_id, soul_id,
             },
+            MemuCommittedChange::MentionChanged { node } => {
+                let mut atom = atom_from_node(&node);
+                atom["mentions_only"] = true.into();
+                Self::MemuMemoryEdited { atom, user_id, soul_id }
+            }
             MemuCommittedChange::Updated { node, previous_summary, memory_id } => {
                 let id = node["id"].as_str()?;
                 if id.starts_with("category:") {
@@ -918,6 +923,18 @@ mod tests {
             }
             _ => panic!("Wrong variant"),
         }
+    }
+
+    #[test]
+    fn mention_change_updates_memory_views_but_not_wording_review() {
+        let event = ServerEvent::from_memu_commit(MemuCommittedChange::MentionChanged {
+            node: serde_json::json!({"id":"memory:m1","entity_ids":["entity:e1"]}),
+        }, "owner".into(), "soul".into()).unwrap();
+        assert_eq!(event.owner(), Some(("owner", "soul")));
+        let wire = serde_json::to_value(event).unwrap();
+        assert_eq!(wire["type"], "MemuMemoryEdited");
+        assert_eq!(wire["atom"]["mentions_only"], true);
+        assert_eq!(wire["atom"]["entity_ids"][0], "entity:e1");
     }
 
     #[test]
