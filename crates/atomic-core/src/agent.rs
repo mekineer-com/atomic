@@ -251,6 +251,23 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
                 "query":{"type":"string","description":"Name or alias to look for."}
             }, "required":["query"]}),
         ));
+        tools.push(ToolDefinition::new(
+            "create_entity",
+            "For requested memory curation, create an entity only when search_entities finds no matching identity. Use its returned entity ID to link a memory.",
+            json!({"type":"object","properties":{
+                "name":{"type":"string"}, "entity_type":{"type":"string","description":"For example: person, place, or vessel."},
+                "aliases":{"type":"array","items":{"type":"string"}}
+            },"required":["name","entity_type"]}),
+        ));
+        tools.push(ToolDefinition::new(
+            "set_entity_mention",
+            "Attach or detach an entity mentioned by a memory during requested curation. This does not change the speaker or the wording.",
+            json!({"type":"object","properties":{
+                "atom_id":{"type":"string","description":"The memory's [M#]."},
+                "entity_id":{"type":"string","description":"Exact entity: ID from read, search, or creation."},
+                "action":{"type":"string","enum":["attach","detach"]}
+            },"required":["atom_id","entity_id","action"]}),
+        ));
         for tool in tools.iter_mut().filter(|t| matches!(t.name.as_str(), "get_atom" | "edit_atom")) {
             tool.parameters["properties"]["atom_id"]["description"] =
                 json!("For a memory, use its [M#], e.g. [M42]. Otherwise use the atom ID.");
@@ -273,10 +290,11 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
             json!({"type":"string","description":"Required for a dossier: copy dossier_version from get_atom, edit_atom, or file_memory for this dossier."});
         tools.push(ToolDefinition::new(
             "file_memory",
-            "Attach an active memory to a dossier without changing its prose. Returns the saved dossier_version. Anchor membership is managed by consolidation.",
+            "Attach or detach a memory without editing dossier prose. Only make membership changes the owner has requested. Only active memories can be attached. Remove the memory's citation from the dossier prose before detaching it. Returns the saved dossier_version. Anchor membership is managed by consolidation.",
             json!({"type":"object", "properties":{
-                "atom_id":{"type":"string","description":"The [M#] of the memory to file"},
+                "atom_id":{"type":"string","description":"The [M#] of the memory to attach or detach"},
                 "category_id":{"type":"string","description":"The category: ID of the dossier"},
+                "action":{"type":"string","enum":["attach","detach"],"default":"attach","description":"Omit to attach. Set to detach to remove membership, not the memory."},
                 "dossier_version":{"type":"string","description":"Copy dossier_version from get_atom, edit_atom, or file_memory for this dossier."}
             },"required":["atom_id","category_id","dossier_version"]}),
         ));
@@ -1281,6 +1299,7 @@ async fn send_memory_mutation(
 
 #[derive(Debug, Clone, Serialize)]
 pub enum MemuCommittedChange {
+    EntityCreated { entity: serde_json::Value },
     Created { node: serde_json::Value },
     Updated {
         node: serde_json::Value,
@@ -1288,6 +1307,54 @@ pub enum MemuCommittedChange {
         memory_id: Option<String>,
     },
     Deleted { id: String, by_agent: bool },
+}
+
+async fn execute_entity_change(
+    tool: &str, args: &serde_json::Value, config: &MemuToolConfig, on_event: &ChatEventCallback,
+) -> Result<String, EditAtomError> {
+    let client = reqwest::Client::new();
+    let scope = [("user_id", &config.user_id), ("soul_id", &config.soul_id)];
+    let publish = |change| on_event(ChatEvent::MemuCommitted {
+        change, user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
+    });
+    if tool == "create_entity" {
+        let mut body = json!({});
+        for key in ["name", "entity_type"] {
+            let text = args[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{key} is required."))?;
+            body[key] = json!(text);
+        }
+        if let Some(aliases) = args.get("aliases") { body["aliases"] = aliases.clone(); }
+        let url = memu_tool_url(config, &["integration", "atomic", "entities"])?;
+        let req = client.post(url).query(&scope).json(&body).timeout(Duration::from_secs(30));
+        let node: serde_json::Value = send_memory_mutation(req, tool).await?.json().await.unwrap_or_default();
+        let Some(id) = node["atom_id"].as_str().filter(|id| id.starts_with("entity:")) else {
+            return Ok("Entity created. Use search_entities to find its ID; do not create it again.".into());
+        };
+        let result = format!("Created {id}");
+        publish(MemuCommittedChange::EntityCreated { entity: node });
+        return Ok(result);
+    }
+
+    let marker = args["atom_id"].as_str().unwrap_or("");
+    if chat_memory_ref(marker).is_none() { return Err("Use the memory's [M#].".to_string().into()); }
+    let entity = args["entity_id"].as_str().and_then(|s| s.strip_prefix("entity:")).filter(|s| !s.is_empty())
+        .ok_or_else(|| "Use the exact entity: ID.".to_string())?;
+    let attach = match args["action"].as_str() {
+        Some("attach") => true, Some("detach") => false,
+        _ => return Err("Choose attach or detach.".to_string().into()),
+    };
+    let memory = resolve_tool_atom_id(Some(config), marker).await?;
+    let raw = memory.strip_prefix("memory:").ok_or_else(|| "Expected a memory ID.".to_string())?;
+    let url = memu_tool_url(config, &["integration", "atomic", "memories", raw, "entities", entity])?;
+    let req = if attach { client.put(url) } else { client.delete(url) };
+    let node: serde_json::Value = send_memory_mutation(req.query(&scope).timeout(Duration::from_secs(30)), tool)
+        .await?.json().await.unwrap_or_default();
+    if node["id"] == memory {
+        publish(MemuCommittedChange::Updated { node, previous_summary: None, memory_id: None });
+    }
+    let action = if attach { "Linked" } else { "Unlinked" };
+    Ok(format!("{action} entity:{entity} on {marker}"))
 }
 
 async fn create_chat_memory(
@@ -1330,19 +1397,25 @@ async fn fetch_similar_chat_memories(
 
 async fn execute_file_memory(
     args: &serde_json::Value, config: &MemuToolConfig, on_event: &ChatEventCallback,
-) -> Result<Option<String>, EditAtomError> {
+) -> Result<String, EditAtomError> {
+    let action = args.get("action").map_or(Some("attach"), serde_json::Value::as_str);
+    let (method, verb, preposition, operation) = match action {
+        Some("attach") => (reqwest::Method::PUT, "Filed", "under", "filing"),
+        Some("detach") => (reqwest::Method::DELETE, "Detached", "from", "detachment"),
+        _ => return Err("file_memory action must be attach or detach.".to_string().into()),
+    };
     let category = args["category_id"].as_str().filter(|id| id.starts_with("category:"))
         .ok_or_else(|| "A category: ID is required".to_string())?;
     let version = args["dossier_version"].as_str().filter(|version| !version.is_empty())
-        .ok_or_else(|| "Copy dossier_version from get_atom before filing.".to_string())?;
+        .ok_or_else(|| "Copy dossier_version from get_atom before changing dossier membership.".to_string())?;
     let memory = resolve_tool_atom_id(Some(config), args["atom_id"].as_str().unwrap_or("")).await?;
-    if !memory.starts_with("memory:") { return Err("Use the [M#] of the memory to file.".to_string().into()); }
+    if !memory.starts_with("memory:") { return Err("Use the [M#] of the memory to attach or detach.".to_string().into()); }
     let url = memu_tool_url(config, &["category", category, "memory", &memory])?;
-    let request = reqwest::Client::new().put(url).timeout(Duration::from_secs(30))
+    let request = reqwest::Client::new().request(method, url).timeout(Duration::from_secs(30))
         .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
         .json(&json!({"dossier_version":version}));
     let response = send_memory_mutation(request, "file_memory").await?;
-    match response.json::<serde_json::Value>().await {
+    let version = match response.json::<serde_json::Value>().await {
         Ok(node) if node["id"] == category => {
             let version = dossier_version(category, node["updated_at"].as_str());
             on_event(ChatEvent::MemuCommitted {
@@ -1352,13 +1425,18 @@ async fn execute_file_memory(
                 user_id: config.user_id.clone(),
                 soul_id: config.soul_id.clone(),
             });
-            Ok(version)
+            version
         }
         _ => {
-            tracing::warn!("Memory filed but live update unavailable");
-            Ok(None)
+            tracing::warn!("Dossier membership changed but live update unavailable");
+            None
         }
-    }
+    };
+    let receipt = match version {
+        Some(version) => format!("dossier_version: {version}"),
+        None => format!("Receipt unavailable. Read the dossier with get_atom before changing it again. Do not repeat this {operation}."),
+    };
+    Ok(format!("{verb} {} {preposition} {}\n{receipt}", args["atom_id"], args["category_id"]))
 }
 
 struct EditAtomResult {
@@ -1896,7 +1974,7 @@ fn recap_messages(
     for row in &conversation.messages {
         for call in &row.tool_calls {
             let mut input = serde_json::Map::new();
-            for key in ["atom_id", "category_id", "query", "cluster_label"] {
+            for key in ["atom_id", "category_id", "entity_id", "action", "query", "cluster_label"] {
                 if let Some(value) = call.tool_input.get(key).and_then(|v| v.as_str()) {
                     input.insert(
                         key.into(),
@@ -1930,6 +2008,8 @@ fn recap_messages(
                 )
             } else if let Some(marker) = saved_created_marker(call) {
                 json!(format!("Created {marker}"))
+            } else if call.tool_name == "create_entity" {
+                json!(text.unwrap_or("completed"))
             } else if call.tool_name == "edit_atom" {
                 let result =
                     text.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
@@ -2533,7 +2613,7 @@ impl ChatToolSession {
                 return Err("This tool call ID already identifies a different request".to_string());
             }
         }
-        if matches!(tool_name, "edit_atom" | "delete_memory" | "file_memory")
+        if matches!(tool_name, "edit_atom" | "delete_memory" | "file_memory" | "create_entity" | "set_entity_mention")
             || (tool_name == "create_atom" && self.memu_tool_config.is_some()) {
             if let Some(index) = self.tool_calls_record[..self.restored_call_count]
                 .iter()
@@ -2615,6 +2695,16 @@ impl ChatToolSession {
                 0,
                 true,
             ),
+            "create_entity" | "set_entity_mention" => {
+                match execute_entity_change(tool_name, &tool_args, self.memu_tool_config.as_ref().expect("integrated tool"), &self.on_event).await {
+                    Ok(result) => (result, 1, false),
+                    Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
+                    Err(EditAtomError::OutcomeUnknown(error)) => {
+                        outcome_unknown = true;
+                        (format!("Entity change outcome unknown: {error}. Do not repeat this change."), 0, true)
+                    }
+                }
+            }
             "search_entities" => {
                 let query = tool_args["query"].as_str().unwrap_or("");
                 match search_entities(self.memu_tool_config.as_ref().expect("integrated tool"), query).await {
@@ -2922,17 +3012,11 @@ impl ChatToolSession {
             }
             "file_memory" => {
                 match execute_file_memory(&tool_args, self.memu_tool_config.as_ref().expect("integrated tool"), &self.on_event).await {
-                    Ok(version) => {
-                        let receipt = match version {
-                            Some(version) => format!("dossier_version: {version}"),
-                            None => "Receipt unavailable. Read the dossier with get_atom before changing it again. Do not repeat this filing.".into(),
-                        };
-                        (format!("Filed {} under {}\n{receipt}", tool_args["atom_id"], tool_args["category_id"]), 1, false)
-                    }
+                    Ok(result) => (result, 1, false),
                     Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
                     Err(EditAtomError::OutcomeUnknown(error)) => {
                         outcome_unknown = true;
-                        (format!("Filing outcome unknown: {error}. Do not repeat this filing."), 0, true)
+                        (format!("Dossier membership change outcome unknown: {error}. Do not repeat this change."), 0, true)
                     }
                 }
             }
@@ -4322,17 +4406,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_chat_chains_filing_into_a_dossier_edit() {
+    async fn native_chat_chains_filing_prose_edits_and_detachment() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
         let dir = TempDir::new().unwrap();
         let core = AtomicCore::open_or_create(dir.path().join("file-memory.db")).unwrap();
         let conv = core.create_conversation(&[], None, Some(("TestOwner", "TestSoul"))).await.unwrap();
         let cid = &conv.conversation.id;
-        let user = core.save_message(cid, "user", "File the memory and edit the dossier").await.unwrap();
+        let user = core.save_message(cid, "user", "File the memory, edit the dossier, and detach it").await.unwrap();
         let server = MockServer::start().await;
         let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
         let dossier = Arc::new(Mutex::new(json!({
-            "id":"category:c1", "summary":"Notes", "summaries_revision":30, "updated_at":C1_UPDATED_AT
+            "id":"category:c1", "summary":"Notes [M42]", "summaries_revision":30, "updated_at":C1_UPDATED_AT
         })));
         let current = Arc::clone(&dossier);
         Mock::given(method("GET")).and(path("/memory/category:c1"))
@@ -4340,24 +4424,41 @@ mod tests {
                 .set_body_json(current.lock().unwrap().clone()))
             .expect(2).mount(&server).await;
         scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
-            .expect(2).mount(&server).await;
+            .expect(5).mount(&server).await;
+        let filed_at = "2026-01-01T00:00:03.123456+00:00";
+        let filed_version = format!("category:c1@{filed_at}");
+        let edited_at = "2026-01-01T00:00:04.123456+00:00";
+        let edited_version = format!("category:c1@{edited_at}");
+        let detached_at = "2026-01-01T00:00:05.123456+00:00";
         Mock::given(method("PUT")).and(path(format!("/category/category:c1/memory/{M42_ID}")))
             .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
             .and(body_json(json!({"dossier_version":C1_VERSION})))
             .respond_with(move |_: &wiremock::Request| {
                 let mut node = dossier.lock().unwrap();
                 *node = json!({"id":"category:c1","summaries_revision":32,"pending":false,
-                    "summary":"Notes","updated_at":"2026-01-01T00:00:03.123456+00:00"});
+                    "summary":"Notes [M42]","updated_at":filed_at});
                 ResponseTemplate::new(200).set_body_json(node.clone())
             })
             .expect(1).mount(&server).await;
         Mock::given(method("PATCH")).and(path("/category/category:c1"))
             .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
             .and(body_json(json!({"summary":"New notes","edited_by":"atomic:agent",
-                "dossier_version":"category:c1@2026-01-01T00:00:03.123456+00:00"})))
+                "dossier_version":filed_version})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"category:c1",
-                "summary":"New notes","updated_at":"2026-01-01T00:00:04.123456+00:00"})))
+                "summary":"New notes","updated_at":edited_at})))
             .expect(1).mount(&server).await;
+        for (version, status, response) in [
+            (C1_VERSION, 409, json!({"detail":"Dossier changed; read it again with get_atom."})),
+            (filed_version.as_str(), 409, json!({"detail":"remove [M42] from dossier text first"})),
+            (edited_version.as_str(), 200, json!({"id":"category:c1","summary":"New notes",
+                "updated_at":detached_at,"summaries_revision":34})),
+        ] {
+            Mock::given(method("DELETE")).and(path(format!("/category/category:c1/memory/{M42_ID}")))
+                .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
+                .and(body_json(json!({"dossier_version":version})))
+                .respond_with(ResponseTemplate::new(status).set_body_json(response))
+                .expect(1).mount(&server).await;
+        }
         let c2_version = "category:c2@2026-01-01T00:00:05Z";
         Mock::given(method("PUT")).and(path(format!("/category/category:c2/memory/{M42_ID}")))
             .and(body_json(json!({"dossier_version":c2_version})))
@@ -4366,6 +4467,13 @@ mod tests {
         let mut session = core.chat_tool_session(cid, &user.id, HashMap::new(), config.clone(), None, None,
             move |event| { if matches!(&event, ChatEvent::MemuCommitted { .. }) { tx.send(event).unwrap(); } },
         ).await.unwrap();
+        for (i, action) in [json!("remove"), json!(null), json!(true)].into_iter().enumerate() {
+            let invalid = session.execute(&format!("invalid-{i}"), "file_memory", json!({
+                "category_id":"category:c1","atom_id":"[M42]","dossier_version":C1_VERSION,"action":action
+            })).await.unwrap();
+            assert!(invalid.is_error && invalid.content.contains("action must be attach or detach"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
         let receipt = |content: &str| content.lines().find_map(|line| line.strip_prefix("dossier_version: ")).unwrap().to_string();
         let read = session.execute("read", "get_atom", json!({"atom_id":"category:c1"})).await.unwrap();
         assert!(!read.is_error && !read.content.contains("summaries_revision"));
@@ -4380,28 +4488,49 @@ mod tests {
             user_id, soul_id,
         } if node["id"] == "category:c1" && node["summaries_revision"] == 32
             && memory_id == M42_ID && user_id == "TestOwner" && soul_id == "TestSoul"));
+        let detach = |version: &str| json!({
+            "category_id":"category:c1","atom_id":"[M42]","dossier_version":version,"action":"detach"
+        });
+        let stale = session.execute("detach-stale", "file_memory", detach(C1_VERSION)).await.unwrap();
+        assert!(stale.is_error && stale.content.contains("Dossier changed"));
+        let cited = session.execute("detach-cited", "file_memory", detach(&receipt(&filed.content))).await.unwrap();
+        assert!(cited.is_error && cited.content.contains("remove [M42] from dossier text first"));
+        assert!(rx.try_recv().is_err());
         let edit = session.execute("edit", "edit_atom", json!({
             "atom_id":"category:c1","dossier_version":receipt(&filed.content),
             "edits":[{"operation":"replace_all","content":"New notes"}]
         })).await.unwrap();
         assert!(!edit.is_error, "{}", edit.content);
         let saved: serde_json::Value = serde_json::from_str(&edit.content).unwrap();
-        assert_eq!(saved["dossier_version"], "category:c1@2026-01-01T00:00:04.123456+00:00");
+        assert_eq!(saved["dossier_version"], edited_version);
         assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
             change: MemuCommittedChange::Updated { memory_id: None, .. }, ..
         }));
-        let args = json!({"category_id":"category:c2","atom_id":"[M42]","dossier_version":c2_version});
+        let detach_args = detach(saved["dossier_version"].as_str().unwrap());
+        let detached = session.execute("detach", "file_memory", detach_args.clone()).await.unwrap();
+        assert!(!detached.is_error && detached.content.starts_with("Detached "));
+        assert_eq!(receipt(&detached.content), format!("category:c1@{detached_at}"));
+        assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::Updated { node, memory_id: Some(memory_id), previous_summary: None },
+            user_id, soul_id,
+        } if node["id"] == "category:c1" && node["summary"] == "New notes"
+            && memory_id == M42_ID && user_id == "TestOwner" && soul_id == "TestSoul"));
+        let args = json!({"category_id":"category:c2","atom_id":"[M42]","dossier_version":c2_version,"action":"attach"});
         let filed = session.execute("file-c2", "file_memory", args.clone()).await.unwrap();
         assert!(!filed.is_error && filed.content.contains("Do not repeat this filing."));
         drop(session);
-        let mut resumed = core.chat_tool_session(cid, &user.id, HashMap::new(), config, None, None, |_| {})
+        let mut resumed = core.chat_tool_session(cid, &user.id, HashMap::new(), config, None, None,
+            |event| assert!(!matches!(event, ChatEvent::MemuCommitted { .. })))
             .await.unwrap();
+        let replay = resumed.execute("resume-detach", "file_memory", detach_args).await.unwrap();
+        assert!(!replay.is_error);
+        assert_eq!(replay.content, detached.content);
         let replay = resumed.execute("resume-file-c2", "file_memory", args).await.unwrap();
         assert!(!replay.is_error);
         assert_eq!(replay.content, filed.content);
         assert!(rx.try_recv().is_err());
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 13);
         server.verify().await;
     }
 
@@ -7296,6 +7425,46 @@ mod tests {
 
         assert_eq!(atom.tags[0].id, "category:c1");
         assert_eq!(atom.tags[0].name, "Core");
+    }
+
+    #[tokio::test]
+    async fn chat_entity_writes_use_exact_ids_and_resume_without_recreating() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
+        let server = MockServer::start().await;
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("curation.db")).unwrap();
+        let conv = core.create_conversation(&[], None, Some(("TestOwner", "TestSoul"))).await.unwrap();
+        let cid = &conv.conversation.id;
+        let msg = core.save_message(cid, "user", "Correct the mentioned vessel").await.unwrap();
+        let scope = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        let scoped = |verb, url: &str| Mock::given(method(verb)).and(path(url))
+            .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"));
+        let args = json!({"name":"Drift","entity_type":"vessel"});
+        scoped("POST","/integration/atomic/entities").and(body_json(args.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"e1","atom_id":"entity:e1"})))
+            .expect(1).mount(&server).await;
+        scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot())).expect(2).mount(&server).await;
+        for verb in ["PUT","DELETE"] {
+            let url = format!("/integration/atomic/memories/{}/entities/e1", M42_ID.strip_prefix("memory:").unwrap());
+            scoped(verb, &url).respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot())).expect(1).mount(&server).await;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut session = core.chat_tool_session(cid, &msg.id, HashMap::new(), scope.clone(), None, None,
+            move |event| { if let ChatEvent::MemuCommitted { change, .. } = event { tx.send(change).unwrap(); } },
+        ).await.unwrap();
+        let created = session.execute("create", "create_entity", args.clone()).await.unwrap();
+        assert_eq!(created.content, "Created entity:e1");
+        assert!(matches!(rx.try_recv().unwrap(), MemuCommittedChange::EntityCreated {entity} if entity["id"] == "e1"));
+        let mention = |action| json!({"action":action,"atom_id":"[M42]","entity_id":"entity:e1"});
+        for action in ["attach","detach"] {
+            assert!(!session.execute(action, "set_entity_mention", mention(action)).await.unwrap().is_error);
+            assert!(matches!(rx.try_recv().unwrap(), MemuCommittedChange::Updated { node, previous_summary: None, .. } if node["id"] == M42_ID));
+        }
+        assert!(session.execute("bad", "set_entity_mention", mention("misspelled")).await.unwrap().is_error);
+        drop(session);
+        let mut resumed = core.chat_tool_session(cid, &msg.id, HashMap::new(), scope, None, None, |_| {}).await.unwrap();
+        assert_eq!(resumed.execute("retry", "create_entity", args).await.unwrap().content, created.content);
+        server.verify().await;
     }
 
     #[tokio::test]

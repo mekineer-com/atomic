@@ -34,7 +34,11 @@ pub async fn create(
     )
     .await
     {
-        Ok(body) => HttpResponse::Ok().json(body),
+        Ok(body) => {
+            super::memu_reviews::broadcast_commit(&state, &config,
+                atomic_core::agent::MemuCommittedChange::EntityCreated { entity: body.clone() });
+            HttpResponse::Ok().json(body)
+        }
         Err(response) => response,
     }
 }

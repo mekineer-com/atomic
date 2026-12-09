@@ -358,6 +358,11 @@ pub enum ServerEvent {
         user_id: String,
         soul_id: String,
     },
+    MemuEntityCreated {
+        entity: serde_json::Value,
+        user_id: String,
+        soul_id: String,
+    },
     MemuMemoryEdited {
         atom: serde_json::Value,
         user_id: String,
@@ -529,6 +534,7 @@ impl ServerEvent {
                 user_id, soul_id, ..
             }
             | Self::MemuMemoryCreated { user_id, soul_id, .. }
+            | Self::MemuEntityCreated { user_id, soul_id, .. }
             | Self::MemuMemoryEdited { user_id, soul_id, .. }
             | Self::MemuMemoryDeleted {
                 user_id, soul_id, ..
@@ -558,6 +564,10 @@ impl ServerEvent {
         use crate::routes::memu_proxy::atom_from_node;
 
         Some(match change {
+            MemuCommittedChange::EntityCreated { entity } => {
+                entity["atom_id"].as_str()?.strip_prefix("entity:")?;
+                Self::MemuEntityCreated { entity, user_id, soul_id }
+            }
             MemuCommittedChange::Created { node } => Self::MemuMemoryCreated {
                 atom: atom_from_node(&node), user_id, soul_id,
             },
@@ -908,6 +918,20 @@ mod tests {
             }
             _ => panic!("Wrong variant"),
         }
+    }
+
+    #[test]
+    fn entity_creation_notifies_only_the_owner_and_soul() {
+        let created = serde_json::json!({"id":"e1", "atom_id":"entity:e1", "name":"Drift"});
+        let event = ServerEvent::from_chat(atomic_core::ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::EntityCreated { entity: created.clone() },
+            user_id: "owner".into(), soul_id: "soul".into(),
+        }, "workspace".into(), None).unwrap();
+        assert_eq!(event.owner(), Some(("owner", "soul")));
+        assert_eq!(event.database_id(), None);
+        let wire = serde_json::to_value(event).unwrap();
+        assert_eq!(wire["type"], "MemuEntityCreated");
+        assert_eq!(wire["entity"], created);
     }
 
     #[test]

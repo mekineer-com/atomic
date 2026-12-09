@@ -38,6 +38,8 @@ export function normalizeServerEvent(data: Record<string, unknown>): NormalizedE
       return { event: 'memu-memory-created', payload: {
         atom: data.atom, user_id: data.user_id, soul_id: data.soul_id,
       } };
+    case 'MemuEntityCreated':
+      return { event: 'memu-entity-created', payload: data.entity };
     case 'AtomUpdated':
     case 'MemuMemoryEdited':
       return { event: 'atom-updated', payload: data.atom };

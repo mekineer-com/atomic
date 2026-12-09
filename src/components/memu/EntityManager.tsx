@@ -71,6 +71,33 @@ export function entitySaveCommand(isRelationship: boolean, promoting: boolean) {
   return isRelationship ? 'update_memu_relationship' : 'update_memu_entity';
 }
 
+function useEntityList(setError: (error: string | null) => void) {
+  const [entities, setEntities] = useState<EntitySummary[]>([]);
+  const pending = useRef<EntitySummary[] | null>(null);
+  const loadEntities = useCallback(async () => {
+    // Keep creations delivered while an older list request was in flight.
+    const arrivals: EntitySummary[] = [];
+    pending.current = arrivals;
+    try {
+      const result = await getTransport().invoke<{ entities: EntitySummary[] }>('list_memu_entities');
+      if (pending.current !== arrivals) return;
+      setEntities(result.entities.concat(arrivals.filter(a => !result.entities.some(e => e.id === a.id))));
+      setError(null);
+    } finally {
+      if (pending.current === arrivals) pending.current = null;
+    }
+  }, [setError]);
+  useEffect(() => {
+    const unsubscribe = getTransport().subscribe<EntitySummary>('memu-entity-created', entity => {
+      pending.current?.push(entity);
+      setEntities(current => current.some(e => e.id === entity.id) ? current : [...current, entity]);
+    });
+    loadEntities().catch(err => setError(String(err)));
+    return () => { pending.current = null; unsubscribe(); };
+  }, [loadEntities, setError]);
+  return { entities, loadEntities };
+}
+
 export function MemoryEntityControls({
   memoryId,
   entityIds = [],
@@ -84,21 +111,15 @@ export function MemoryEntityControls({
   readOnly?: boolean;
   onUpdated: (atom: AtomWithTags) => void;
 }) {
-  const [entities, setEntities] = useState<EntitySummary[]>([]);
   const [query, setQuery] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const { entities } = useEntityList(setError);
   const openReader = useUIStore(s => s.openReader);
   const attached = new Set(entityIds.map(id => id.replace(/^entity:/, '')));
   const matches = entities.filter(entity => !entity.ignored && !attached.has(entity.id) && (
     entity.name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()) ||
     (entity.properties.aliases ?? []).some(alias => alias.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
   )).slice(0, 8);
-
-  useEffect(() => {
-    getTransport().invoke<{ entities: EntitySummary[] }>('list_memu_entities')
-      .then(result => setEntities(result.entities))
-      .catch(err => setError(err instanceof Error ? err.message : String(err)));
-  }, []);
 
   const change = async (entityId: string, attach: boolean) => {
     setError(null);
@@ -549,7 +570,6 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
 }
 
 export function EntityManager({ active = true }: { active?: boolean } = {}) {
-  const [entities, setEntities] = useState<EntitySummary[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [type, setType] = useState('all');
@@ -558,22 +578,16 @@ export function EntityManager({ active = true }: { active?: boolean } = {}) {
   const [orphanOnly, setOrphanOnly] = useState(false);
   const [sort, setSort] = useState<SortMode>('name');
   const [error, setError] = useState<string | null>(null);
+  const { entities, loadEntities } = useEntityList(setError);
   const [creating, setCreating] = useState(false);
   const [creatingEntity, setCreatingEntity] = useState(false);
   const [readerEditing, setReaderEditing] = useState(false);
   const [newName, setNewName] = useState('');
   const [newType, setNewType] = useState('person');
 
-  const loadEntities = useCallback(async () => {
-    const result = await getTransport().invoke<{ entities: EntitySummary[] }>('list_memu_entities');
-    setEntities(result.entities);
-    setSelectedId(current => current ?? result.entities.find(entity => !entity.ignored)?.id ?? null);
-    setError(null);
-  }, []);
-
   useEffect(() => {
-    loadEntities().catch(err => setError(err instanceof Error ? err.message : String(err)));
-  }, [loadEntities]);
+    setSelectedId(current => current ?? entities.find(entity => !entity.ignored)?.id ?? null);
+  }, [entities]);
 
   const createEntity = async (event: FormEvent) => {
     event.preventDefault();

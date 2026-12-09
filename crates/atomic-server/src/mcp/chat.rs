@@ -567,10 +567,18 @@ mod tests {
             let schema = &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
             assert_eq!(schema["properties"]["dossier_version"]["type"], "string");
             assert!(schema["properties"].get("summaries_revision").is_none());
+            let required = schema["required"].as_array().unwrap();
             assert_eq!(
-                schema["required"].as_array().unwrap().contains(&json!("dossier_version")),
+                required.contains(&json!("dossier_version")),
                 name == "file_memory",
             );
+            if name == "file_memory" {
+                let action = &schema["properties"]["action"];
+                assert_eq!(action["type"], "string");
+                assert_eq!(action["enum"], json!(["attach", "detach"]));
+                assert_eq!(action["default"], "attach");
+                assert!(!required.contains(&json!("action")));
+            }
         }
         assert_eq!(
             tools

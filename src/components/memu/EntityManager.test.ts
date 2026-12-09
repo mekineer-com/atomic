@@ -66,6 +66,22 @@ describe('entitySaveCommand', () => {
 });
 
 describe('entity reader ownership and link refresh', () => {
+  it('keeps an entity created in chat while the first list read is in flight', async () => {
+    let finish!: (result: {entities: ReturnType<typeof entity>[]}) => void;
+    transport.invoke.mockImplementation((cmd: string, args?: {id: string}) => {
+      if (cmd === 'list_memu_entities') return new Promise(resolve => { finish = resolve; });
+      if (cmd === 'get_memu_entity') return Promise.resolve(entity(args!.id));
+      throw new Error(cmd);
+    });
+    await act(async () => { root.render(createElement(EntityManager)); });
+    await act(async () => {
+      transport.listeners.get('memu-entity-created')?.forEach(callback => callback(entity('New')));
+      finish({entities: [entity('Earlier')]});
+    });
+    const list = container.querySelector('aside')!.textContent;
+    expect(list).toContain('Fictional Earlier');
+    expect(list).toContain('Fictional New');
+  });
   it('updates the Entities list count when another sitting removes a linked memory', async () => {
     let linked = true;
     transport.invoke.mockImplementation(async (cmd: string) => {
