@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Plus, Search, Users } from 'lucide-react';
 import { getTransport } from '../../lib/transport';
+import type { EntityMergedEvent } from '../../lib/transport/types';
 import type { AtomWithTags, SemanticSearchResult } from '../../stores/atoms';
 import { useCanvasStore } from '../../stores/canvas';
 import { useUIStore } from '../../stores/ui';
@@ -71,30 +72,47 @@ export function entitySaveCommand(isRelationship: boolean, promoting: boolean) {
   return isRelationship ? 'update_memu_relationship' : 'update_memu_entity';
 }
 
-function useEntityList(setError: (error: string | null) => void) {
+function useEntityList(active: boolean, setError: (error: string | null) => void, onMerged?: (event: EntityMergedEvent) => void) {
   const [entities, setEntities] = useState<EntitySummary[]>([]);
   const pending = useRef<EntitySummary[] | null>(null);
+  const needsLoad = useRef(true);
   const loadEntities = useCallback(async () => {
     // Keep creations delivered while an older list request was in flight.
     const arrivals: EntitySummary[] = [];
     pending.current = arrivals;
+    needsLoad.current = false;
     try {
       const result = await getTransport().invoke<{ entities: EntitySummary[] }>('list_memu_entities');
       if (pending.current !== arrivals) return;
       setEntities(result.entities.concat(arrivals.filter(a => !result.entities.some(e => e.id === a.id))));
       setError(null);
+    } catch (err) {
+      if (pending.current === arrivals) throw err;
     } finally {
       if (pending.current === arrivals) pending.current = null;
     }
   }, [setError]);
   useEffect(() => {
-    const unsubscribe = getTransport().subscribe<EntitySummary>('memu-entity-created', entity => {
+    const transport = getTransport();
+    const reload = () => void loadEntities().catch(err => setError(err instanceof Error ? err.message : String(err)));
+    const created = transport.subscribe<EntitySummary>('memu-entity-created', entity => {
       pending.current?.push(entity);
       setEntities(current => current.some(e => e.id === entity.id) ? current : [...current, entity]);
     });
-    loadEntities().catch(err => setError(err instanceof Error ? err.message : String(err)));
-    return () => { pending.current = null; unsubscribe(); };
-  }, [loadEntities, setError]);
+    const merged = transport.subscribe<EntityMergedEvent>('memu-entity-merged', event => {
+      setEntities(current => current.filter(entity => entity.id !== event.duplicate_id));
+      onMerged?.(event);
+      if (active) reload();
+      else needsLoad.current = true;
+    });
+    if (active && needsLoad.current) reload();
+    return () => {
+      if (pending.current) needsLoad.current = true;
+      pending.current = null;
+      created();
+      merged();
+    };
+  }, [active, loadEntities, onMerged, setError]);
   return { entities, loadEntities };
 }
 
@@ -103,17 +121,19 @@ export function MemoryEntityControls({
   entityIds = [],
   entityNames = [],
   readOnly = false,
+  active = true,
   onUpdated,
 }: {
   memoryId: string;
   entityIds?: string[];
   entityNames?: string[];
   readOnly?: boolean;
+  active?: boolean;
   onUpdated: (atom: AtomWithTags) => void;
 }) {
   const [query, setQuery] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const { entities } = useEntityList(setError);
+  const { entities } = useEntityList(active, setError);
   const openReader = useUIStore(s => s.openReader);
   const attached = new Set(entityIds.map(id => id.replace(/^entity:/, '')));
   const matches = entities.filter(entity => !entity.ignored && !attached.has(entity.id) && (
@@ -254,12 +274,28 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
     const transport = getTransport();
     const updated = transport.subscribe('atom-updated', refreshLinks);
     const deleted = transport.subscribe('memu-memory-deleted', refreshLinks);
-    if (active && (linksPending.current || displayOnLoad.current === 'initial')) {
+    const merged = transport.subscribe<EntityMergedEvent>('memu-entity-merged', ({ keep_id, duplicate_id }) => {
+      if (entityId === keep_id || duplicateId === keep_id || duplicateId === duplicate_id) {
+        ++mergeGeneration.current;
+        setMergePreview(null);
+        setMergeOpen(false);
+      }
+      if (entityId !== keep_id) return;
+      // A merge can replace editable fields; don't let Edit reopen from the old snapshot.
+      setEditing(false);
+      setPromoting(false);
+      setEntity(null);
+      setError(null);
+      displayOnLoad.current = 'initial';
+      if (active) void load().catch(failed);
+      else ++loadGeneration.current;
+    });
+    if (active && (linksPending.current || displayOnLoad.current)) {
       void load(linksPending.current).catch(failed);
       linksPending.current = false;
     }
-    return () => { updated(); deleted(); };
-  }, [active, load]);
+    return () => { updated(); deleted(); merged(); };
+  }, [active, duplicateId, entityId, load]);
 
   const refresh = async () => {
     await load();
@@ -395,6 +431,8 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
       loadGeneration.current += 1;
       displayOnLoad.current = null;
       setEntity(merged);
+      setEditing(false);
+      setPromoting(false);
       setMergeOpen(false);
       onChanged?.();
     } catch (err) {
@@ -578,7 +616,10 @@ export function EntityManager({ active = true }: { active?: boolean } = {}) {
   const [orphanOnly, setOrphanOnly] = useState(false);
   const [sort, setSort] = useState<SortMode>('name');
   const [error, setError] = useState<string | null>(null);
-  const { entities, loadEntities } = useEntityList(setError);
+  const selectMergeKeeper = useCallback(({ keep_id, duplicate_id }: EntityMergedEvent) => {
+    setSelectedId(current => current === duplicate_id ? keep_id : current);
+  }, []);
+  const { entities, loadEntities } = useEntityList(active, setError, selectMergeKeeper);
   const [creating, setCreating] = useState(false);
   const [creatingEntity, setCreatingEntity] = useState(false);
   const [readerEditing, setReaderEditing] = useState(false);

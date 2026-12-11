@@ -269,6 +269,16 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
                 "action":{"type":"string","enum":["attach","detach"]}
             },"required":["atom_id","entity_id","action"]}),
         ));
+        tools.push(ToolDefinition::new(
+            "merge_entities",
+            "Read both entities' linked memories; a shared name doesn't prove identity. Preview first. Apply only at the owner's request; the keeper retains its ID, name and type, and the duplicate is permanently removed. If unsure which to keep, ask.",
+            json!({"type":"object","properties":{
+                "keep_id":{"type":"string","description":"Exact entity: ID of the keeper."},
+                "duplicate_id":{"type":"string","description":"Exact entity: ID of the duplicate to absorb."},
+                "action":{"type":"string","enum":["preview","apply"],"default":"preview",
+                    "description":"Omit for a read-only preview. Use apply to commit the merge."}
+            },"required":["keep_id","duplicate_id"]}),
+        ));
         for tool in tools.iter_mut().filter(|t| matches!(t.name.as_str(), "get_atom" | "edit_atom")) {
             tool.parameters["properties"]["atom_id"]["description"] =
                 json!("For a memory, use its [M#], e.g. [M42]. Otherwise use the atom ID.");
@@ -1345,6 +1355,7 @@ async fn send_memory_mutation(
 #[derive(Debug, Clone, Serialize)]
 pub enum MemuCommittedChange {
     EntityCreated { entity: serde_json::Value },
+    EntityMerged { keep_id: String, duplicate_id: String },
     MentionChanged { node: serde_json::Value },
     Created { node: serde_json::Value },
     Updated {
@@ -1353,6 +1364,72 @@ pub enum MemuCommittedChange {
         memory_id: Option<String>,
     },
     Deleted { id: String, by_agent: bool },
+}
+
+async fn execute_merge_entities(
+    args: &serde_json::Value, config: &MemuToolConfig, on_event: &ChatEventCallback,
+) -> Result<String, EditAtomError> {
+    let exact_id = |key: &str| {
+        args[key].as_str().and_then(|id| id.strip_prefix("entity:"))
+            .filter(|id| !id.is_empty() && !id.chars().any(char::is_whitespace))
+            .ok_or_else(|| format!("{key} must be an exact entity: ID."))
+    };
+    let keep = exact_id("keep_id")?;
+    let duplicate = exact_id("duplicate_id")?;
+    if keep == duplicate {
+        return Err("The keeper and duplicate must be different entities.".to_string().into());
+    }
+    let action = args.get("action").map_or(Some("preview"), serde_json::Value::as_str);
+    let route = match action {
+        Some("preview") => "merge-preview",
+        Some("apply") => "merge",
+        _ => return Err("Choose preview or apply.".to_string().into()),
+    };
+    let url = memu_tool_url(config, &["integration", "atomic", "entities", keep, route])?;
+    let client = reqwest::Client::new();
+    let scope = [("user_id", config.user_id.as_str()), ("soul_id", config.soul_id.as_str())];
+    if action == Some("apply") {
+        let request = client.post(url).query(&scope).timeout(Duration::from_secs(30))
+            .json(&json!({"duplicate_entity_id":duplicate}));
+        // The scoped write confirms both requested IDs even if the response body is unavailable.
+        send_memory_mutation(request, "merge_entities").await?;
+        on_event(ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::EntityMerged {
+                keep_id: keep.to_string(), duplicate_id: duplicate.to_string(),
+            },
+            user_id: config.user_id.clone(),
+            soul_id: config.soul_id.clone(),
+        });
+        return Ok(format!("Merged entity:{duplicate} into entity:{keep}."));
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct MergeSide {
+        atom_id: String,
+        name: String,
+        entity_type: String,
+        linked_memory_count: usize,
+    }
+    #[derive(Deserialize, Serialize)]
+    struct MergePreview {
+        canonical: MergeSide,
+        duplicate: MergeSide,
+        impact: serde_json::Value,
+        conflicts: Vec<String>,
+        warnings: Vec<String>,
+        can_merge: bool,
+    }
+    let preview: MergePreview = client.get(url).query(&scope).query(&[("duplicate_entity_id", duplicate)])
+        .timeout(Duration::from_secs(30)).send().await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("memU merge preview failed: {e}"))?
+        .json().await.map_err(|e| format!("Invalid memU merge preview: {e}"))?;
+    if args["keep_id"] != preview.canonical.atom_id.as_str()
+        || args["duplicate_id"] != preview.duplicate.atom_id.as_str() {
+        return Err("memU merge preview did not match the requested keeper and duplicate.".to_string().into());
+    }
+    let details = serde_json::to_string(&preview).map_err(|e| e.to_string())?;
+    Ok(format!("Merge preview only. No changes made.\n{details}"))
 }
 
 async fn execute_entity_change(
@@ -2022,7 +2099,7 @@ fn recap_messages(
     for row in &conversation.messages {
         for call in &row.tool_calls {
             let mut input = serde_json::Map::new();
-            for key in ["atom_id", "category_id", "entity_id", "action", "query", "cluster_label"] {
+            for key in ["atom_id", "category_id", "entity_id", "keep_id", "duplicate_id", "action", "query", "cluster_label"] {
                 if let Some(value) = call.tool_input.get(key).and_then(|v| v.as_str()) {
                     input.insert(
                         key.into(),
@@ -2058,6 +2135,12 @@ fn recap_messages(
                 json!(format!("Created {marker}"))
             } else if call.tool_name == "create_entity" {
                 json!(text.unwrap_or("completed"))
+            } else if call.tool_name == "merge_entities" {
+                if call.tool_input["action"] == "apply" {
+                    json!(text.unwrap_or("completed"))
+                } else {
+                    json!("previewed; no merge performed")
+                }
             } else if call.tool_name == "edit_atom" {
                 let result =
                     text.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
@@ -2668,6 +2751,7 @@ impl ChatToolSession {
         // Fresh relationship calls reach the server, which rechecks the dossier receipt for filing.
         if (tool_name == "file_memory" && existing.is_some())
             || matches!(tool_name, "edit_atom" | "delete_memory" | "create_entity")
+            || (tool_name == "merge_entities" && tool_args["action"] == "apply")
             || (tool_name == "create_atom" && self.memu_tool_config.is_some()) {
             let restored = &self.tool_calls_record[..self.restored_call_count];
             // An exact ID wins, even if it failed. A new ID can claim one saved success.
@@ -2755,8 +2839,14 @@ impl ChatToolSession {
                 0,
                 true,
             ),
-            "create_entity" | "set_entity_mention" => {
-                match execute_entity_change(tool_name, &tool_args, self.memu_tool_config.as_ref().expect("integrated tool"), &self.on_event).await {
+            "create_entity" | "set_entity_mention" | "merge_entities" => {
+                let config = self.memu_tool_config.as_ref().expect("integrated tool");
+                let result = if tool_name == "merge_entities" {
+                    execute_merge_entities(&tool_args, config, &self.on_event).await
+                } else {
+                    execute_entity_change(tool_name, &tool_args, config, &self.on_event).await
+                };
+                match result {
                     Ok(result) => (result, 1, false),
                     Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
                     Err(EditAtomError::OutcomeUnknown(error)) => {
@@ -7547,6 +7637,138 @@ mod tests {
 
         assert_eq!(atom.tags[0].id, "category:c1");
         assert_eq!(atom.tags[0].name, "Core");
+    }
+
+    #[tokio::test]
+    async fn chat_entity_merge_previews_and_checkpoints_the_apply_outcome() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
+        assert!(!get_tools(false).iter().any(|tool| tool.name == "merge_entities"));
+        for status in [200, 409, 500] {
+            let dir = TempDir::new().unwrap();
+            let core = AtomicCore::open_or_create(dir.path().join("merge-entities.db")).unwrap();
+            let conv = core.create_conversation(&[], None, Some(("TestOwner", "TestSoul"))).await.unwrap();
+            let cid = &conv.conversation.id;
+            let msg = core.save_message(cid, "user", "Merge the duplicate vessel into the keeper").await.unwrap();
+            let server = MockServer::start().await;
+            let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+            let scoped = |verb, url: &str| Mock::given(method(verb)).and(path(url))
+                .and(query_param("user_id", "TestOwner")).and(query_param("soul_id", "TestSoul"));
+            let conflict = "Ignore states differ";
+            let conflicts = if status == 409 { vec![conflict] } else { vec![] };
+            let impact = json!({"memory_count":1,"category_titles":["Vessels"],"current_triple_count":2,
+                "historical_triple_count":3,"speaker_memory_count":4,"aliases":["Drifter"],"source_refs":[]});
+            let committed = Arc::new(AtomicBool::new(false));
+            let merged = Arc::clone(&committed);
+            let preview = json!({
+                "canonical":{"id":"keeper","atom_id":"entity:keeper","name":"Drift","entity_type":"vessel",
+                    "linked_memory_count":2,"memories":[{"summary":"Do not echo full memory text."}]},
+                "duplicate":{"id":"copy","atom_id":"entity:copy","name":"Drifter","entity_type":"boat",
+                    "linked_memory_count":1},
+                "impact":impact,"conflicts":conflicts,"warnings":["Name or alias also belongs to North Wind"],
+                "can_merge":status != 409
+            });
+            scoped("GET", "/integration/atomic/entities/keeper/merge-preview")
+                .and(query_param("duplicate_entity_id", "copy"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if merged.load(Ordering::Relaxed) {
+                        ResponseTemplate::new(404)
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(preview.clone())
+                    }
+                }).expect(if status == 500 { 1 } else { 2 }).mount(&server).await;
+            let reply = match status {
+                409 => ResponseTemplate::new(status).set_body_json(json!({"detail":{"conflicts":conflicts}})),
+                _ => ResponseTemplate::new(status),
+            };
+            scoped("POST", "/integration/atomic/entities/keeper/merge")
+                .and(body_json(json!({"duplicate_entity_id":"copy"})))
+                .respond_with(move |_: &wiremock::Request| {
+                    committed.store(status == 200, Ordering::Relaxed);
+                    reply.clone()
+                })
+                .expect(1).mount(&server).await;
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let observe = move |event| {
+                if let ChatEvent::MemuCommitted { .. } = &event { tx.send(event).unwrap(); }
+            };
+            let mut session = core.chat_tool_session(cid, &msg.id, HashMap::new(), config.clone(), None, None, observe.clone())
+                .await.unwrap();
+            for (i, invalid) in [
+                json!({"keep_id":"keeper","duplicate_id":"entity:copy","action":"apply"}),
+                json!({"keep_id":"entity:keeper","duplicate_id":"entity:keeper","action":"apply"}),
+                json!({"keep_id":"entity:keeper","duplicate_id":"entity:copy","action":null}),
+            ].into_iter().enumerate() {
+                assert!(session.execute(&format!("invalid-{i}"), "merge_entities", invalid).await.unwrap().is_error);
+            }
+            assert!(server.received_requests().await.unwrap().is_empty());
+            let pair = json!({"keep_id":"entity:keeper","duplicate_id":"entity:copy"});
+            let preview = session.execute("preview", "merge_entities", pair.clone()).await.unwrap();
+            assert!(!preview.is_error);
+            let (heading, details) = preview.content.split_once('\n').unwrap();
+            assert_eq!(heading, "Merge preview only. No changes made.");
+            let details: serde_json::Value = serde_json::from_str(details).unwrap();
+            assert_eq!(details["canonical"], json!({"atom_id":"entity:keeper","name":"Drift",
+                "entity_type":"vessel","linked_memory_count":2}));
+            assert_eq!(details["duplicate"], json!({"atom_id":"entity:copy","name":"Drifter",
+                "entity_type":"boat","linked_memory_count":1}));
+            assert_eq!(details["impact"], impact);
+            assert_eq!(details["conflicts"], json!(conflicts));
+            assert_eq!(details["can_merge"], status != 409);
+            assert_eq!(details["warnings"], json!(["Name or alias also belongs to North Wind"]));
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method.as_str(), "GET");
+            assert!(rx.try_recv().is_err());
+
+            let mut apply = pair.clone();
+            apply["action"] = json!("apply");
+            let result = session.execute("apply", "merge_entities", apply.clone()).await;
+            if status == 500 {
+                assert!(result.err().unwrap().contains("outcome is unknown"));
+                let blocked = session.execute("apply-again", "merge_entities", apply.clone()).await;
+                assert!(blocked.err().unwrap().contains("outcome is unknown"));
+            } else {
+                let result = result.unwrap();
+                if status == 200 {
+                    assert!(!result.is_error && result.content == "Merged entity:copy into entity:keeper.");
+                    assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
+                        change: MemuCommittedChange::EntityMerged { keep_id, duplicate_id }, user_id, soul_id,
+                    } if keep_id == "keeper" && duplicate_id == "copy" && user_id == "TestOwner" && soul_id == "TestSoul"));
+                } else {
+                    assert!(result.is_error && result.content.contains(conflict));
+                }
+            }
+            assert!(rx.try_recv().is_err());
+            drop(session);
+            let saved = core.saved_chat_tool_records(cid, &msg.id, config.clone()).await.unwrap();
+            let saved_apply = saved.tool_calls.iter().find(|call| call.id == "apply").unwrap();
+            assert_eq!(saved_apply.status, if status == 200 { "complete" } else { "failed" });
+            assert_eq!(saved_apply.outcome_unknown(), status == 500);
+
+            let resumed = core.chat_tool_session(cid, &msg.id, HashMap::new(), config, None, None, observe).await;
+            if status == 500 {
+                assert!(resumed.err().unwrap().to_string().contains("outcome is unknown"));
+            } else {
+                let mut resumed = resumed.unwrap();
+                let preview = resumed.execute("retry-preview", "merge_entities", pair).await.unwrap();
+                assert_eq!(preview.is_error, status == 200);
+                if status == 200 { assert!(preview.content.contains("404")); }
+                if status == 200 {
+                    // The regenerated ID claims the receipt before the exact ID reuses it.
+                    for id in ["retry-apply", "apply"] {
+                        let replay = resumed.execute(id, "merge_entities", apply.clone()).await.unwrap();
+                        assert!(!replay.is_error);
+                        assert_eq!(replay.content, saved_tool_output(saved_apply).unwrap());
+                        assert_eq!(server.received_requests().await.unwrap().len(), 3, "{id} sent another request");
+                    }
+                }
+            }
+            assert!(rx.try_recv().is_err());
+            assert_eq!(server.received_requests().await.unwrap().len(), if status == 500 { 2 } else { 3 });
+            server.verify().await;
+        }
     }
 
     #[tokio::test]

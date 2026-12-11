@@ -24,6 +24,27 @@ vi.mock('../lib/transport', () => {
 });
 vi.mock('../lib/openalma-identity', () => ({ currentIdentity: () => ({ userId: 'TestOwner', soulId: 'TestSoul' }) }));
 
+it('invalidates canvas labels and removes only the merged duplicate reader', async () => {
+  const root = createRoot(document.createElement('div'));
+  const remove = vi.spyOn(useUIStore.getState(), 'removeAtomFromTabs').mockImplementation(() => {});
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  function Subscriber() { useEmbeddingEvents(); return null; }
+  try {
+    invoke.mockReset().mockResolvedValue({ databases: [] });
+    await act(async () => root.render(createElement(Subscriber)));
+    const before = useCanvasStore.getState().canvasInvalidation;
+    const event = normalizeServerEvent({ type: 'MemuEntityMerged', keep_id: 'keeper',
+      duplicate_id: 'duplicate', user_id: 'TestOwner', soul_id: 'TestSoul' })!;
+    await act(async () => handlers.get(event.event)?.(event.payload as Record<string, unknown>));
+    expect(remove).toHaveBeenCalledExactlyOnceWith('entity:duplicate');
+    expect(useCanvasStore.getState().canvasInvalidation).toBe(before + 1);
+  } finally {
+    await act(async () => root.unmount());
+    remove.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each([true, false])('inserts committed memories once (HTTP first: %s)', async (httpFirst) => {
   const previous = useAtomsStore.getState();
   const previousSource = useUIStore.getState().knowledgeSource;

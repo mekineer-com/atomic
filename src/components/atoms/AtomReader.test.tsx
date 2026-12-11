@@ -27,10 +27,10 @@ vi.mock('../../hooks', () => ({
 }));
 vi.mock('../canvas/MiniGraphPreview', () => ({ MiniGraphPreview: () => null }));
 vi.mock('../memu/EntityManager', () => ({
-  MemoryEntityControls: ({ entityNames = [], onUpdated, readOnly }: {
-    entityNames?: string[]; onUpdated: (atom: AtomWithTags) => void; readOnly?: boolean;
+  MemoryEntityControls: ({ entityNames = [], onUpdated, readOnly, active }: {
+    entityNames?: string[]; onUpdated: (atom: AtomWithTags) => void; readOnly?: boolean; active?: boolean;
   }) => <>
-    <div data-entity-links>{entityNames.join(', ')}</div>
+    <div data-entity-links data-picker-active={active}>{entityNames.join(', ')}</div>
     <button disabled={readOnly} onClick={async () => {
       onUpdated(await transport.invoke('detach_memu_entity', { memoryId: 'm1', entityId: 'old' }));
     }}>Detach entity</button>
@@ -815,6 +815,35 @@ describe.each(['memory', 'category'])('AtomReader %s link draft protection', kin
     });
     return textarea;
   };
+
+  if (kind === 'memory') it('refreshes merged entity labels without disturbing an open wording draft', async () => {
+    const original = originalValue();
+    transport.invoke.mockResolvedValueOnce(original)
+      .mockResolvedValueOnce({ ...original, entity_ids: ['entity:keeper'], entity_names: ['Keeper link'] });
+    const { container, root } = await mount(original.id);
+    try {
+      const textarea = await edit(container);
+      await act(async () => {
+        transport.listeners.get('memu-entity-merged')?.({ keep_id: 'other', duplicate_id: 'unrelated' });
+      });
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        transport.listeners.get('memu-entity-merged')?.({ keep_id: 'keeper', duplicate_id: 'old' });
+      });
+      expect(container.querySelector('[data-entity-links]')?.textContent).toBe('Keeper link');
+      expect(textarea.value).toBe('Fictional draft');
+      expect(textarea.readOnly).toBe(false);
+      expect(container.querySelector('[data-picker-active="true"]')).not.toBeNull();
+      await act(async () => useUIStore.getState().retireTab('tab-1'));
+      expect(container.querySelector('[data-picker-active="false"]')).not.toBeNull();
+      await act(async () => {
+        transport.listeners.get('memu-entity-merged')?.({ keep_id: 'keeper', duplicate_id: 'another' });
+      });
+      expect(transport.invoke).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
 
   if (kind === 'category') it('shows a chat filing without overwriting the open dossier draft', async () => {
     const updated = originalValue();

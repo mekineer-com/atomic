@@ -363,6 +363,12 @@ pub enum ServerEvent {
         user_id: String,
         soul_id: String,
     },
+    MemuEntityMerged {
+        keep_id: String,
+        duplicate_id: String,
+        user_id: String,
+        soul_id: String,
+    },
     MemuMemoryEdited {
         atom: serde_json::Value,
         user_id: String,
@@ -535,6 +541,7 @@ impl ServerEvent {
             }
             | Self::MemuMemoryCreated { user_id, soul_id, .. }
             | Self::MemuEntityCreated { user_id, soul_id, .. }
+            | Self::MemuEntityMerged { user_id, soul_id, .. }
             | Self::MemuMemoryEdited { user_id, soul_id, .. }
             | Self::MemuMemoryDeleted {
                 user_id, soul_id, ..
@@ -567,6 +574,9 @@ impl ServerEvent {
             MemuCommittedChange::EntityCreated { entity } => {
                 entity["atom_id"].as_str()?.strip_prefix("entity:")?;
                 Self::MemuEntityCreated { entity, user_id, soul_id }
+            }
+            MemuCommittedChange::EntityMerged { keep_id, duplicate_id } => {
+                Self::MemuEntityMerged { keep_id, duplicate_id, user_id, soul_id }
             }
             MemuCommittedChange::Created { node } => Self::MemuMemoryCreated {
                 atom: atom_from_node(&node), user_id, soul_id,
@@ -949,6 +959,25 @@ mod tests {
         let wire = serde_json::to_value(event).unwrap();
         assert_eq!(wire["type"], "MemuEntityCreated");
         assert_eq!(wire["entity"], created);
+    }
+
+    #[test]
+    fn entity_merge_uses_the_same_scoped_event_for_manual_and_chat_commits() {
+        let change = || MemuCommittedChange::EntityMerged {
+            keep_id: "keeper".into(), duplicate_id: "duplicate".into(),
+        };
+        let manual = ServerEvent::from_memu_commit(change(), "owner".into(), "soul".into()).unwrap();
+        let chat = ServerEvent::from_chat(atomic_core::ChatEvent::MemuCommitted {
+            change: change(), user_id: "owner".into(), soul_id: "soul".into(),
+        }, "workspace".into(), None).unwrap();
+        for event in [manual, chat] {
+            assert_eq!(event.owner(), Some(("owner", "soul")));
+            assert_eq!(event.database_id(), None);
+            assert_eq!(serde_json::to_value(event).unwrap(), serde_json::json!({
+                "type": "MemuEntityMerged", "keep_id": "keeper", "duplicate_id": "duplicate",
+                "user_id": "owner", "soul_id": "soul",
+            }));
+        }
     }
 
     #[test]

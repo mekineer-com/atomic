@@ -257,7 +257,15 @@ async fn merge_proxy(
         ])
     };
     match memu_json(request, "memU entity merge").await {
-        Ok(body) => HttpResponse::Ok().json(body),
+        Ok(body) => {
+            if commit {
+                broadcast_commit(&state, &config, atomic_core::agent::MemuCommittedChange::EntityMerged {
+                    keep_id: entity_id,
+                    duplicate_id,
+                });
+            }
+            HttpResponse::Ok().json(body)
+        }
         Err(response) => response,
     }
 }

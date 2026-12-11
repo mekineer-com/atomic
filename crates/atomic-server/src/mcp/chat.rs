@@ -563,6 +563,13 @@ mod tests {
         for field in ["content", "source_role", "day"] {
             assert_eq!(create["properties"][field]["type"], "string");
         }
+        let merge = &tools.iter().find(|tool| tool["name"] == "merge_entities").unwrap()["inputSchema"];
+        assert_eq!(merge["required"], json!(["keep_id", "duplicate_id"]));
+        for field in ["keep_id", "duplicate_id"] {
+            assert_eq!(merge["properties"][field]["type"], "string");
+        }
+        assert_eq!(merge["properties"]["action"]["enum"], json!(["preview", "apply"]));
+        assert_eq!(merge["properties"]["action"]["default"], "preview");
         for name in ["edit_atom", "file_memory"] {
             let schema = &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
             assert_eq!(schema["properties"]["dossier_version"]["type"], "string");

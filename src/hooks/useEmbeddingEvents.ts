@@ -5,6 +5,7 @@ import {
   TRANSPORT_CHANGED_EVENT,
   TRANSPORT_CONNECTION_EVENT,
 } from '../lib/transport';
+import type { EntityMergedEvent } from '../lib/transport/types';
 import { dossierAtom, invalidateMemoryList, matchesMemoryScope, reconcileMemoryCreation, useAtomsStore, type DossierChangeEvent, type MemoryCreatedEvent } from '../stores/atoms';
 import { useTagsStore } from '../stores/tags';
 import { useUIStore } from '../stores/ui';
@@ -138,6 +139,11 @@ export function useEmbeddingEvents() {
         }
         useCanvasStore.getState().invalidateCanvasData();
         scheduleStatusReconcile();
+      }));
+
+      unsubs.push(transport.subscribe<EntityMergedEvent>('memu-entity-merged', ({ duplicate_id }) => {
+        useUIStore.getState().removeAtomFromTabs(`entity:${duplicate_id}`);
+        useCanvasStore.getState().invalidateCanvasData();
       }));
 
       unsubs.push(transport.subscribe<DossierChangeEvent>('memu-reviews-changed', change => {

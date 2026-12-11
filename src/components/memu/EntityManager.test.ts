@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const transport = vi.hoisted(() => ({
   invoke: vi.fn(),
-  listeners: new Map<string, Set<(atom: { id: string }) => void>>(),
-  subscribe: vi.fn((event: string, callback: (atom: { id: string }) => void) => {
+  listeners: new Map<string, Set<(payload: unknown) => void>>(),
+  subscribe: vi.fn((event: string, callback: (payload: unknown) => void) => {
     const listeners = transport.listeners.get(event) ?? new Set();
     listeners.add(callback);
     transport.listeners.set(event, listeners);
@@ -16,7 +16,8 @@ const transport = vi.hoisted(() => ({
 }));
 vi.mock('../../lib/transport', () => ({ getTransport: () => transport }));
 
-import { EntityManager, EntityReader, entitySaveCommand } from './EntityManager';
+import { EntityManager, EntityReader, MemoryEntityControls, entitySaveCommand } from './EntityManager';
+import { normalizeServerEvent } from '../../lib/transport/event-normalizer';
 
 const entity = (id: string, linked = false) => ({
   id, atom_id: `entity:${id}`, name: `Fictional ${id}`, normalized: id,
@@ -54,6 +55,12 @@ function emitMemory(event = 'atom-updated') {
   transport.listeners.get(event)?.forEach(callback => callback({ id: 'memory:m1' }));
 }
 
+function emitMerge(keep_id: string, duplicate_id: string) {
+  const event = normalizeServerEvent({ type: 'MemuEntityMerged', keep_id, duplicate_id,
+    user_id: 'TestOwner', soul_id: 'TestSoul' })!;
+  transport.listeners.get(event.event)?.forEach(callback => callback(event.payload));
+}
+
 describe('entitySaveCommand', () => {
   it.each([
     [false, false, 'update_memu_entity'],
@@ -66,6 +73,106 @@ describe('entitySaveCommand', () => {
 });
 
 describe('entity reader ownership and link refresh', () => {
+  it('coalesces hidden picker merges and does not load an inactive picker until opened', async () => {
+    transport.invoke.mockResolvedValueOnce({ entities: [entity('B'), entity('C')] })
+      .mockResolvedValue({ entities: [entity('A')] });
+    const render = (active: boolean) => act(async () => {
+      root.render(createElement(MemoryEntityControls, { memoryId: 'memory:atlas', active, onUpdated: vi.fn() }));
+    });
+    await render(false);
+    expect(transport.invoke).not.toHaveBeenCalled();
+    await render(true);
+    expect(transport.invoke).toHaveBeenCalledExactlyOnceWith('list_memu_entities');
+    await render(false);
+    await act(async () => { emitMerge('A', 'B'); emitMerge('A', 'C'); });
+    expect(transport.invoke).toHaveBeenCalledTimes(1);
+    await render(true);
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      const input = container.querySelector('input')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Fictional');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('Fictional A');
+    expect(container.textContent).not.toMatch(/Fictional [BC]/);
+  });
+
+  it.each(['duplicate', 'unrelated draft'])('refreshes the roster after a merge with %s selected', async selected => {
+    let merged = false;
+    transport.invoke.mockImplementation(async (cmd: string, args?: { id: string }) => {
+      if (cmd === 'list_memu_entities') return { entities: [
+        entity('A', merged), ...(!merged ? [entity('B')] : []), entity('C'),
+      ] };
+      if (cmd === 'get_memu_entity') return entity(args!.id, merged && args!.id === 'A');
+      throw new Error(cmd);
+    });
+    await act(async () => { root.render(createElement(EntityManager)); });
+    const id = selected === 'duplicate' ? 'B' : 'C';
+    await act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>('aside button')].find(button => button.textContent?.startsWith(`Fictional ${id}`))!.click();
+    });
+    if (id === 'C') {
+      await click('Edit');
+      await act(async () => {
+        const input = container.querySelector('article input')!;
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'Unsaved unrelated name');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    merged = true;
+    await act(async () => emitMerge('A', 'B'));
+    const list = container.querySelector('aside')!.textContent;
+    expect(list).toContain('Fictional A');
+    expect(list).toContain('1 memories');
+    expect(list).not.toContain('Fictional B');
+    if (id === 'C') {
+      expect(container.querySelector<HTMLInputElement>('article input')?.value).toBe('Unsaved unrelated name');
+      expect(transport.invoke.mock.calls.filter(([command, args]) => command === 'get_memu_entity' && args.id === 'C')).toHaveLength(1);
+    } else {
+      expect(container.querySelector('article h1')?.textContent).toBe('Fictional A');
+      expect(container.textContent).toContain('Fresh fictional link');
+    }
+  });
+
+  it.each(['active', 'hidden'])('retires the stale %s keeper draft and saves only refreshed merge fields', async visibility => {
+    const merged = { ...entity('A', true), is_relationship: true,
+      properties: { aliases: ['Original alias', 'Merged alias'], relationship: 'Merged relationship' } };
+    let finish!: (value: typeof merged) => void;
+    transport.invoke.mockResolvedValueOnce(entity('A'))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce({}).mockResolvedValueOnce(merged);
+    const render = (active: boolean) => act(async () => { root.render(createElement(EntityReader, { entityId: 'A', active })); });
+    await render(true);
+    await click('Make relationship');
+    await act(async () => {
+      const aliases = container.querySelector<HTMLInputElement>('input[placeholder="Comma separated"]')!;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(aliases, 'Stale draft alias');
+      aliases.dispatchEvent(new Event('input', { bubbles: true }));
+      const prose = container.querySelector('textarea')!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(prose, 'Stale draft relationship');
+      prose.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    if (visibility === 'hidden') await render(false);
+    await act(async () => emitMerge('A', 'B'));
+    if (visibility === 'hidden') {
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await render(true);
+    }
+    expect(transport.invoke).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('article')).toBeNull();
+    await act(async () => { finish(merged); });
+    expect(container.textContent).toContain('Fresh fictional link');
+    expect(container.querySelector('textarea')).toBeNull();
+    await click('Edit');
+    expect(container.querySelector<HTMLInputElement>('input[placeholder="Comma separated"]')?.value).toBe('Original alias, Merged alias');
+    expect(container.querySelector('textarea')?.value).toBe('Merged relationship');
+    await click('Save');
+    expect(transport.invoke).toHaveBeenNthCalledWith(3, 'update_memu_relationship', {
+      id: 'A', name: 'Fictional A', entityType: 'person',
+      aliases: ['Original alias', 'Merged alias'], relationship: 'Merged relationship',
+    });
+  });
+
   it('keeps an entity created in chat while the first list read is in flight', async () => {
     let finish!: (result: {entities: ReturnType<typeof entity>[]}) => void;
     transport.invoke.mockImplementation((cmd: string, args?: {id: string}) => {

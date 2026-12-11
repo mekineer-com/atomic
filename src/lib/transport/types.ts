@@ -14,3 +14,8 @@ export interface HttpTransportConfig {
   baseUrl: string;
   authToken: string;
 }
+
+export interface EntityMergedEvent {
+  keep_id: string;
+  duplicate_id: string;
+}

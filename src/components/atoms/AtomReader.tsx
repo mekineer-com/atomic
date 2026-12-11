@@ -13,6 +13,7 @@ import { useCanvasStore } from '../../stores/canvas';
 import { useInlineEditor } from '../../hooks';
 import { formatDate } from '../../lib/date';
 import { getTransport } from '../../lib/transport';
+import type { EntityMergedEvent } from '../../lib/transport/types';
 import { findSimilarAtoms } from '../../lib/api';
 import { readerEditorActions } from '../../lib/reader-editor-bridge';
 import { currentIdentity } from '../../lib/openalma-identity';
@@ -319,7 +320,13 @@ export function AtomReader({
     const onDelete = transport.subscribe('memu-memory-deleted', () => {
       void refreshAtom().catch(console.error);
     });
-    return () => { onUpdate(); onReview(); onDelete(); };
+    const onMerge = memoryReader ? transport.subscribe<EntityMergedEvent>('memu-entity-merged', ({ keep_id, duplicate_id }) => {
+      const displayed = atomRef.current;
+      if (!displayed || displayed.entity_ids?.some(id => id === `entity:${keep_id}` || id === `entity:${duplicate_id}`)) {
+        void refreshAtom().catch(console.error);
+      }
+    }) : null;
+    return () => { onUpdate(); onReview(); onDelete(); onMerge?.(); };
   }, [atomId, categoryReader, memoryReader, memuReader, refreshAtom]);
 
   // Watch the atoms store for updates to the currently viewed atom
@@ -436,7 +443,7 @@ export function AtomReader({
           scrollKey={viewKey}
           highlightText={highlightText}
           initialEditing={initialEditing}
-          active={active}
+          active={active && current}
           retired={retired}
           currentAvailable={currentAvailable}
           onDirtyChange={(dirty) => { dirtyRef.current = dirty; }}
@@ -1182,6 +1189,7 @@ function AtomReaderContent({
             {isMemuMemory && !historical && (
               <MemoryEntityControls
                 memoryId={atom.id}
+                active={active && !retired}
                 readOnly={retired || memuStatus !== 'idle'}
                 entityIds={atom.entity_ids}
                 entityNames={atom.entity_names}
