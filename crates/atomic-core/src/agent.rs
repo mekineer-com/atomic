@@ -271,7 +271,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ));
         tools.push(ToolDefinition::new(
             "merge_entities",
-            "Read both entities' linked memories; a shared name doesn't prove identity. Preview first. Apply only at the owner's request; the keeper retains its ID, name and type, and the duplicate is permanently removed. If unsure which to keep, ask.",
+            "Read both entities' linked memories and relationship details; a shared name doesn't prove identity. Preview first. Prefer the name you usually use. Apply only at the owner's request; the keeper retains its ID, name and type, and the duplicate is permanently removed. If unsure, ask.",
             json!({"type":"object","properties":{
                 "keep_id":{"type":"string","description":"Exact entity: ID of the keeper."},
                 "duplicate_id":{"type":"string","description":"Exact entity: ID of the duplicate to absorb."},
@@ -908,12 +908,13 @@ struct EntityMatch {
     name: String,
     entity_type: String,
     ignored: bool,
-    properties: EntityAliases,
+    properties: EntityProperties,
 }
 
 #[derive(Deserialize)]
-struct EntityAliases {
+struct EntityProperties {
     aliases: Option<Vec<String>>,
+    relationship: Option<String>,
 }
 
 impl EntityMatch {
@@ -931,6 +932,7 @@ impl EntityMatch {
 struct EntityDetail {
     #[serde(flatten)]
     entity: EntityMatch,
+    is_relationship: bool,
     memories: Vec<LinkedMemory>,
 }
 
@@ -1101,7 +1103,14 @@ async fn execute_get_atom(
             let url = memu_tool_url(config, &["integration", "atomic", "entities", id])?;
             let detail: Option<EntityDetail> = get_memu_detail(config, url).await?;
             return Ok(detail.filter(|d| d.entity.atom_id == atom_id).map(|d| {
-                let mut lines = vec![d.entity.label(), format!("Linked memories: {}", d.memories.len())];
+                let mut lines = vec![d.entity.label()];
+                if d.is_relationship {
+                    lines.push(match d.entity.properties.relationship.as_deref().filter(|s| !s.is_empty()) {
+                        Some(text) => format!("Owner-declared relationship: {text}"),
+                        None => "Owner-declared relationship".into(),
+                    });
+                }
+                lines.push(format!("Linked memories: {}", d.memories.len()));
                 for m in d.memories {
                     lines.push(format!("{}: {}", m.memory_ref.unwrap_or(m.id), m.summary));
                 }
@@ -1424,10 +1433,6 @@ async fn execute_merge_entities(
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("memU merge preview failed: {e}"))?
         .json().await.map_err(|e| format!("Invalid memU merge preview: {e}"))?;
-    if args["keep_id"] != preview.canonical.atom_id.as_str()
-        || args["duplicate_id"] != preview.duplicate.atom_id.as_str() {
-        return Err("memU merge preview did not match the requested keeper and duplicate.".to_string().into());
-    }
     let details = serde_json::to_string(&preview).map_err(|e| e.to_string())?;
     Ok(format!("Merge preview only. No changes made.\n{details}"))
 }
@@ -7869,7 +7874,8 @@ mod tests {
         Mock::given(method("GET")).and(path("/integration/atomic/entities/e9"))
             .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "atom_id":"entity:e9","name":"Drift","entity_type":"vessel","ignored":false,"properties":{},
+                "atom_id":"entity:e9","name":"Drift","entity_type":"vessel","ignored":false,
+                "is_relationship":true,"properties":{"relationship":"The lighthouse tender I crewed."},
                 "memories":[{"id":"memory:m1","memory_ref":"[M42]","summary":"Drift carried the telescope."}]
             }))).expect(1).mount(&server).await;
         let dir = TempDir::new().unwrap();
@@ -7885,6 +7891,7 @@ mod tests {
         assert!(page.content.contains("entity:e9") && !page.content.contains("entity:e1"));
         let exact = session.execute("read-e9","get_atom",json!({"atom_id":"entity:e9"})).await.unwrap();
         assert!(exact.content.contains("[M42]: Drift carried the telescope."));
+        assert!(exact.content.contains("Owner-declared relationship: The lighthouse tender I crewed."));
         let alias = session.execute("alias", "search_entities", json!({"query":"north wind"})).await.unwrap();
         assert!(alias.content.contains("entity:e1") && !alias.content.contains("entity:e2"));
         let none = session.execute("none", "search_entities", json!({"query":"Lighthouse"})).await.unwrap();

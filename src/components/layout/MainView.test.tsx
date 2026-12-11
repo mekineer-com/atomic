@@ -4,7 +4,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const transport = vi.hoisted(() => ({ invoke: vi.fn(), subscribe: vi.fn(() => () => undefined) }));
+const transport = vi.hoisted(() => {
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  return {
+    invoke: vi.fn(),
+    subscribe: vi.fn((event: string, callback: (payload: unknown) => void) => {
+      const callbacks = listeners.get(event) ?? new Set();
+      listeners.set(event, callbacks);
+      callbacks.add(callback);
+      return () => { callbacks.delete(callback); };
+    }),
+    emit: (event: string, payload: unknown) => listeners.get(event)?.forEach(callback => callback(payload)),
+  };
+});
 vi.mock('../../lib/transport', () => ({ getTransport: () => transport }));
 vi.mock('../../hooks', () => ({
   useIsMobile: () => false,
@@ -116,6 +128,39 @@ function draftValues(reader: HTMLElement) {
 }
 
 describe('MainView entity reader lifecycle', () => {
+  it.each(['resolves', 'rejects'])('shows a merged notice on Back even if a stale detail read %s', async outcome => {
+    let settle!: () => void;
+    let reads = 0;
+    const invoke = transport.invoke.getMockImplementation()!;
+    transport.invoke.mockImplementation((command: string, args?: { id: string }) => {
+      if (command !== 'get_memu_entity' || args?.id !== 'fictional-entity' || ++reads !== 2) return invoke(command, args);
+      return new Promise((resolve, reject) => {
+        settle = () => {
+          if (outcome === 'resolves') resolve(invoke(command, args));
+          else reject(new Error('Obsolete entity read failed'));
+        };
+      });
+    });
+    await openEntity();
+    await act(async () => transport.emit('atom-updated', { id: 'memory:linked' }));
+    await act(async () => useUIStore.getState().openReader('entity:unrelated'));
+    await edit(activeReader(), ['Unrelated draft']);
+    await act(async () => transport.emit('memu-entity-merged', { keep_id: 'keeper', duplicate_id: 'fictional-entity' }));
+    expect(draftValues(activeReader())[0]).toBe('Unrelated draft');
+    await act(async () => useUIStore.getState().tabBack());
+    expect(container.textContent).toContain('This entity was merged into another.');
+    expect(activeReader()).toBeUndefined();
+    await act(async () => {
+      settle();
+      transport.emit('atom-updated', { id: 'memory:linked' });
+    });
+    expect(container.textContent).toContain('This entity was merged into another.');
+    expect(activeReader()).toBeUndefined();
+    expect(reads).toBe(2);
+    await act(async () => useUIStore.getState().tabForward());
+    expect(draftValues(activeReader())[0]).toBe('Unrelated draft');
+  });
+
   it.each([
     ['resolve', 'before'], ['resolve', 'after'], ['reject', 'before'], ['reject', 'after'],
   ])('ignores an obsolete initial read that will %s %s the replacement read after Back', async (outcome, order) => {

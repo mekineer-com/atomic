@@ -194,6 +194,7 @@ export function MemoryEntityControls({
 
 export function EntityReader({ entityId, active = true, onChanged, onDeleted, onEditingChange }: { entityId: string; active?: boolean; onChanged?: () => void; onDeleted?: () => void; onEditingChange?: (editing: boolean) => void }) {
   const [entity, setEntity] = useState<EntityDetail | null>(null);
+  const [mergedAway, setMergedAway] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [promoting, setPromoting] = useState(false);
@@ -265,6 +266,7 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
   }, [load]);
 
   useEffect(() => {
+    if (mergedAway) return;
     const failed = (err: unknown) => setError(err instanceof Error ? err.message : String(err));
     const refreshLinks = (atom: { id: string }) => {
       if (!atom.id.startsWith('memory:')) return;
@@ -275,6 +277,14 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
     const updated = transport.subscribe('atom-updated', refreshLinks);
     const deleted = transport.subscribe('memu-memory-deleted', refreshLinks);
     const merged = transport.subscribe<EntityMergedEvent>('memu-entity-merged', ({ keep_id, duplicate_id }) => {
+      if (entityId === duplicate_id) {
+        ++loadGeneration.current;
+        ++mergeGeneration.current;
+        setEntity(null);
+        setEditing(false);
+        setMergedAway(true);
+        return;
+      }
       if (entityId === keep_id || duplicateId === keep_id || duplicateId === duplicate_id) {
         ++mergeGeneration.current;
         setMergePreview(null);
@@ -295,7 +305,7 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
       linksPending.current = false;
     }
     return () => { updated(); deleted(); merged(); };
-  }, [active, duplicateId, entityId, load]);
+  }, [active, duplicateId, entityId, load, mergedAway]);
 
   const refresh = async () => {
     await load();
@@ -482,6 +492,7 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
     }
   };
 
+  if (mergedAway) return <div className="p-6 text-sm text-[var(--color-text-tertiary)]">This entity was merged into another.</div>;
   if (error && !entity) return <div className="p-6 text-sm text-red-400">{error}</div>;
   if (!entity) return <div className="p-6 text-sm text-[var(--color-text-tertiary)]">Loading entity...</div>;
 

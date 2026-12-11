@@ -443,7 +443,7 @@ export function AtomReader({
           scrollKey={viewKey}
           highlightText={highlightText}
           initialEditing={initialEditing}
-          active={active && current}
+          active={active}
           retired={retired}
           currentAvailable={currentAvailable}
           onDirtyChange={(dirty) => { dirtyRef.current = dirty; }}
