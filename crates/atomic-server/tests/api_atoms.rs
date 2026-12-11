@@ -7,6 +7,7 @@ use actix_web::{App, HttpRequest, HttpResponse, HttpServer, test as actix_test, 
 use atomic_core::storage::{AtomStore, SqliteStorage};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -672,6 +673,30 @@ fn start_memu_memory_stub() -> (String, actix_web::dev::ServerHandle) {
             .route("/integration/atomic/tags", web::get().to(memu_tags))
             .route("/integration/atomic/search", web::get().to(memu_search))
             .route(
+                "/integration/atomic/entities/keeper/merge-preview",
+                web::get().to(|query: web::Query<HashMap<String, String>>| async move {
+                    assert_eq!(query["user_id"], "TestOwner");
+                    assert_eq!(query["soul_id"], "TestSoul");
+                    assert_eq!(query["duplicate_entity_id"], "duplicate");
+                    HttpResponse::Ok().json(json!({"can_merge": true}))
+                }),
+            )
+            .route(
+                "/integration/atomic/entities/keeper/merge",
+                web::post().to(
+                    |query: web::Query<HashMap<String, String>>, body: web::Json<Value>| async move {
+                        assert_eq!(query["user_id"], "TestOwner");
+                        assert_eq!(query["soul_id"], "TestSoul");
+                        match body["duplicate_entity_id"].as_str() {
+                            Some("blocked") => HttpResponse::Conflict()
+                                .json(json!({"detail": {"conflicts": ["Ignore states differ"]}})),
+                            Some("duplicate") => HttpResponse::Ok().json(json!({"id": "keeper"})),
+                            other => panic!("unexpected duplicate ID: {other:?}"),
+                        }
+                    },
+                ),
+            )
+            .route(
                 "/integration/atomic/canvas-source",
                 web::get().to(memu_canvas_source),
             )
@@ -1206,6 +1231,54 @@ async fn test_memory_delete_broadcasts_only_after_success_and_preserves_conflict
         other => panic!("unexpected event: {other:?}"),
     }
     assert!(events.try_recv().is_err());
+
+    memu_handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn test_manual_entity_merge_broadcasts_only_on_successful_apply() {
+    use atomic_server::state::ServerEvent;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let (memu_url, memu_handle) = start_memu_memory_stub();
+    let ctx = TestCtx::new_with_memu(Some(memu_url)).await;
+    let app = actix_test::init_service(test_app(&ctx)).await;
+    let mut events = ctx.state.event_tx.subscribe();
+
+    let req = actix_test::TestRequest::get()
+        .uri("/api/memu/entities/keeper/merge-preview?duplicate_entity_id=duplicate")
+        .insert_header(ctx.auth_header())
+        .insert_header(("X-OpenAlma-User", "TestOwner"))
+        .insert_header(("X-OpenAlma-Soul", "TestSoul"))
+        .to_request();
+    let response = actix_test::call_service(&app, req).await;
+    assert_eq!(response.status(), 200);
+    let body: Value = actix_test::read_body_json(response).await;
+    assert_eq!(body["can_merge"], true);
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+
+    for (duplicate_id, status) in [("blocked", 409), ("duplicate", 200)] {
+        let req = actix_test::TestRequest::post()
+            .uri("/api/memu/entities/keeper/merge")
+            .insert_header(ctx.auth_header())
+            .insert_header(("X-OpenAlma-User", "TestOwner"))
+            .insert_header(("X-OpenAlma-Soul", "TestSoul"))
+            .set_json(json!({"duplicate_entity_id": duplicate_id}))
+            .to_request();
+        let response = actix_test::call_service(&app, req).await;
+        assert_eq!(response.status().as_u16(), status);
+        let body: Value = actix_test::read_body_json(response).await;
+        if status == 409 {
+            assert_eq!(body["error"]["conflicts"], json!(["Ignore states differ"]));
+        } else {
+            assert_eq!(body["id"], "keeper");
+            let event = events.try_recv().unwrap();
+            assert_eq!(event.owner(), Some(("TestOwner", "TestSoul")));
+            assert!(matches!(event, ServerEvent::MemuEntityMerged { keep_id, duplicate_id, .. }
+                if keep_id == "keeper" && duplicate_id == "duplicate"));
+        }
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    }
 
     memu_handle.stop(true).await;
 }
