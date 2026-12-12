@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef } from 'react';
+
 interface ChatInputProps {
   value: string;
   onChange: (value: string) => void;
@@ -15,9 +17,17 @@ export function ChatInput({
   disabled = false,
   placeholder = 'Type a message...',
 }: ChatInputProps) {
+  const input = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const field = input.current!;
+    field.style.height = '';
+    if (value) field.style.height = `${field.scrollHeight}px`;
+  }, [value]);
+
   return (
     <div className="flex-shrink-0 p-3 border-t border-[var(--color-border)]">
       <textarea
+        ref={input}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={onKeyDown}
@@ -32,12 +42,6 @@ export function ChatInput({
         style={{
           minHeight: '44px',
           maxHeight: '200px',
-        }}
-        onInput={(e) => {
-          // Auto-resize textarea
-          const target = e.target as HTMLTextAreaElement;
-          target.style.height = 'auto';
-          target.style.height = `${Math.min(target.scrollHeight, 200)}px`;
         }}
       />
     </div>
