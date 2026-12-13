@@ -668,15 +668,19 @@ describe('PendingReviewPanel', () => {
     await act(async () => {
       transport.listeners.get('atom-updated')?.({
         id: 'memory:m1', content: 'old memory', source: 'profile', approved_at: null, published_at: '2026-04-09',
+        source_role: 'peer', speaker_label: 'Guest',
       });
     });
     expect(container.querySelector<HTMLSelectElement>('select[aria-label="Memory type"]')?.value).toBe('profile');
+    expect(container.textContent).toContain('Source: peer / Guest');
     await act(async () => {
       transport.listeners.get('atom-updated')?.({
         id: 'memory:m1', content: 'external memory', approved_at: null, published_at: null,
+        source_role: null, speaker_label: null,
       });
     });
     expect(day.value).toBe('');
+    expect(container.textContent).toContain('Source: unknown');
     const textarea = container.querySelector('textarea')!;
     expect(textarea.value).toBe('external memory');
 

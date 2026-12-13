@@ -19,7 +19,7 @@ import { readerEditorActions } from '../../lib/reader-editor-bridge';
 import { currentIdentity } from '../../lib/openalma-identity';
 import { DossierMarkdown, DossierUsageLinks, MemoryCitationLinks } from '../memu/DossierMarkdown';
 import { MemoryEntityControls } from '../memu/EntityManager';
-import { MemoryDay, MemoryType } from '../memu/MemoryDay';
+import { MemoryDay, MemorySource, MemoryType } from '../memu/MemoryDay';
 import { atomLinkExtension, type AtomLinkSuggestion, type AtomLinkSuggestionSource } from '../../editor/atom-links';
 import { placeholder } from '@codemirror/view';
 import type {
@@ -54,7 +54,9 @@ const readerScrollPositions = new Map<string, number>();
 function memuEditableFieldsChanged(before: AtomWithTags, after: AtomWithTags): boolean {
   if (before.content !== after.content) return true;
   if (before.id.startsWith('memory:')) return Boolean(before.historical) !== Boolean(after.historical)
-    || before.published_at !== after.published_at || before.source !== after.source;
+    || before.published_at !== after.published_at || before.source !== after.source
+    || before.source_role !== after.source_role || before.speaker_id !== after.speaker_id
+    || before.speaker_label !== after.speaker_label;
   if (!before.id.startsWith('category:')) return false;
   return before.title !== after.title
     || (before.description ?? '') !== (after.description ?? '')
@@ -983,7 +985,7 @@ function AtomReaderContent({
                           <MemoryType value={memoryType} onChange={setMemoryType} disabled={retired || memuStatus !== 'idle'} />
                           <MemoryDay type={atom.source} value={day} onChange={setDay} disabled={retired || memuStatus !== 'idle'} />
                         </>}
-                        <span>Source: {[atom.source_role, atom.speaker_label].filter(Boolean).join(' / ') || 'unknown'}</span>
+                        <MemorySource memory={atom} />
                       </div>
                     )}
                     {isMemuCategory && (

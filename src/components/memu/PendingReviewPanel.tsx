@@ -4,7 +4,7 @@ import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsag
 import { matchesMemoryScope, reconcileMemoryCreation, type MemoryCreatedEvent } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
 import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
-import { MemoryDay, MemoryType } from './MemoryDay';
+import { MemoryDay, MemorySource, MemoryType } from './MemoryDay';
 
 type MemoryReview = {
   id: string;
@@ -12,6 +12,8 @@ type MemoryReview = {
   summary: string;
   previous_summary?: string;
   memory_type: string;
+  source_role?: string | null;
+  speaker_label?: string | null;
   happened_at?: string | null;
   dossier_usages?: DossierUsage[];
   similar_to?: string[];
@@ -21,6 +23,7 @@ type MemoryReview = {
 function memoryReview(atom: AtomWithTags): MemoryReview {
   return {
     id: atom.id, summary: atom.content, memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
+    source_role: atom.source_role, speaker_label: atom.speaker_label,
     happened_at: atom.published_at, dossier_usages: atom.dossier_usages,
   };
 }
@@ -355,7 +358,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         return { ...current, categories, items: [...current.items, edited] };
       }
       return { ...current, categories, items: current.items.map(item => item.id === id
-        ? { ...item, summary: atom.content, memory_type: atom.source ?? item.memory_type, happened_at: atom.published_at, ...edited } : item) };
+        ? { ...item, summary: atom.content, memory_type: atom.source ?? item.memory_type, happened_at: atom.published_at,
+          source_role: atom.source_role, speaker_label: atom.speaker_label, ...edited } : item) };
     });
   }), [markStale]);
 
@@ -560,6 +564,7 @@ function MemoryRow({
       <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
         <MemoryType value={type} onChange={setType} disabled={disabled || busy} />
         <MemoryDay type={item.memory_type} value={day} onChange={setDay} disabled={disabled || busy} />
+        <MemorySource memory={item} />
         {item.similarity != null && (
           <span
             className="rounded-full px-2 py-0.5 font-medium"

@@ -295,10 +295,17 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         }, "required":["content","memory_type"], "additionalProperties":false});
         let memory_type = create.parameters["properties"]["memory_type"].clone();
         let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
-        edit.description = "Edit memory or dossier wording with edits. For memories, you can also change memory_type or day independently. Use the latest receipt for this record. If it changed, reread it with get_atom and reconsider.".into();
+        edit.description = "Edit memory or dossier wording with edits. For memories, you can also change the type, day or source independently. Use the latest receipt for this record. If it changed, reread it with get_atom and reconsider.".into();
         edit.parameters["required"] = json!(["atom_id"]);
         edit.parameters["properties"]["memory_type"] = memory_type;
         edit.parameters["properties"]["day"] = json!({"type":["string","null"],"description":"For a memory, set the day of the experience (YYYY-MM-DD) or pass null to clear it. Omit to keep it."});
+        edit.parameters["properties"]["source_role"] = json!({
+            "type":["string","null"], "enum":["soul","user","peer","entity","environment",null],
+            "description":"Where the information came from, not who entered it. Peer is a participant, entity an absent being, environment a world source. Omit to preserve, null to clear."
+        });
+        edit.parameters["properties"]["source_entity_id"] = json!({"type":"string",
+            "description":"With peer or entity, include the exact entity: ID to keep or set a named speaker. The role alone clears the name and ID."
+        });
         edit.parameters["properties"]["updated_at"] =
             json!({"type":"string","description":"Required for a memory: copy updated_at from get_atom or a successful edit_atom for this memory."});
         edit.parameters["properties"]["dossier_version"] =
@@ -1589,6 +1596,7 @@ struct EditAtomResult {
     atom: AtomWithTags,
     memory_ref: Option<i64>,
     saved_updated_at: Option<String>,
+    saved_source: Option<serde_json::Value>,
     citing_dossiers: Vec<String>,
 }
 
@@ -1633,15 +1641,15 @@ async fn execute_edit_atom(
         };
         let day = tool_args.get("day");
         let memory_type = tool_args.get("memory_type");
-        if (day.is_some() || memory_type.is_some()) && endpoint != "memory" {
-            return Err("Only memories have a day or memory type.".to_string().into());
-        }
-        let mut payload = json!({"edited_by": "atomic:agent"});
-        if let Some(value) = memory_type {
-            payload["memory_type"] = value.clone();
-        }
-        if let Some(day) = day {
-            payload["day"] = day.clone();
+        let source_role = tool_args.get("source_role");
+        let mut payload = json!({});
+        for key in ["day", "memory_type", "source_role", "source_entity_id"] {
+            if let Some(value) = tool_args.get(key) {
+                if endpoint != "memory" {
+                    return Err(format!("{key} is only editable on memories.").into());
+                }
+                payload[key] = value.clone();
+            }
         }
         let summary = if let Some(edits) = tool_args.get("edits") {
             let edits: Vec<AtomEditOperation> = serde_json::from_value(edits.clone())
@@ -1656,9 +1664,10 @@ async fn execute_edit_atom(
                 return Err("Cannot update an atom to empty content".to_string().into());
             }
             payload["summary"] = json!(summary);
-        } else if day.is_none() && memory_type.is_none() {
+        } else if payload == json!({}) {
             return Err("Edits did not change the atom content".to_string().into());
         }
+        payload["edited_by"] = json!("atomic:agent");
 
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -1702,6 +1711,7 @@ async fn execute_edit_atom(
         }
         // A missed receipt or notification must not turn a committed edit into a retry.
         let mut saved_updated_at = None;
+        let mut saved_source = None;
         let mut citing_dossiers = Vec::new();
         let mut result_summary = if endpoint == "memory" {
             summary.clone()
@@ -1711,11 +1721,16 @@ async fn execute_edit_atom(
         match response.json::<serde_json::Value>().await {
             Ok(node) if node["id"] == atom_id
                 && memory_type.is_none_or(|requested| node.get("memory_type") == Some(requested))
+                && source_role.is_none_or(|requested| node.get("source_role") == Some(requested))
                 && (endpoint == "category" || node["summary"].as_str().map(str::trim) == Some(summary.trim())) =>
             {
                 saved_updated_at = parse_optional_string_arg(&node, "updated_at");
                 if memory_type.is_some() {
                     existing.memory_type = parse_optional_string_arg(&node, "memory_type");
+                }
+                if source_role.is_some() {
+                    saved_source = Some(json!({"source_role":node["source_role"],
+                        "speaker_id":node["speaker_id"], "speaker_label":node["speaker_label"]}));
                 }
                 if day.is_some() {
                     let saved = parse_optional_string_arg(&node, "happened_at");
@@ -1748,6 +1763,7 @@ async fn execute_edit_atom(
             memory_ref: existing.memory_ref,
             atom: memu_node_to_atom(existing),
             saved_updated_at,
+            saved_source,
             citing_dossiers,
         }));
     }
@@ -1799,7 +1815,7 @@ async fn execute_edit_atom(
         on_embedding_event,
     );
 
-    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None, citing_dossiers: vec![] }))
+    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None, saved_source: None, citing_dossiers: vec![] }))
 }
 
 // ==================== System Prompt ====================
@@ -3154,7 +3170,7 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at, citing_dossiers })) => {
+                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at, saved_source, citing_dossiers })) => {
                         if self.memu_tool_config.is_none() {
                             (self.on_event)(ChatEvent::AtomUpdated {
                                 conversation_id: self.conversation_id.clone(),
@@ -3183,6 +3199,9 @@ impl ChatToolSession {
                                     result["dossier_version"] = json!(version);
                                 } else {
                                     result["updated_at"] = json!(updated_at);
+                                    if let Some(source) = saved_source {
+                                        result["source"] = source;
+                                    }
                                     if tool_args.get("memory_type").is_some() {
                                         result["memory_type"] = json!(atom.atom.source);
                                     }
@@ -7574,13 +7593,48 @@ mod tests {
             assert_eq!(edit.parameters["required"], if integrated { json!(["atom_id"]) } else { json!(["atom_id", "edits"]) });
             assert_eq!(edit.parameters["properties"].get("day").is_some(), integrated);
             assert_eq!(edit.parameters["properties"].get("memory_type").is_some(), integrated);
+            assert_eq!(edit.parameters["properties"].get("source_role").is_some(), integrated);
             assert!(edit.parameters["properties"].get("summaries_revision").is_none());
-            for field in ["updated_at", "dossier_version"] {
+            for field in ["updated_at", "dossier_version", "source_entity_id"] {
                 assert_eq!(edit.parameters["properties"].get(field).is_some(), integrated);
                 if integrated {
                     assert_eq!(edit.parameters["properties"][field]["type"], "string");
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn source_only_edit_returns_saved_speaker_and_preserves_explicit_null() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("sources.db")).unwrap();
+        let server = MockServer::start().await;
+        let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
+            .expect(2).mount(&server).await;
+        let mut session = ChatToolSession::new(core.storage.clone(), "test".into(), vec![], HashMap::new(),
+            Some(config), None, None, None, Arc::new(|_| {}));
+        for (case, role, id, label) in [
+            ("named", Some("peer"), Some("entity:guide"), Some("Guide")),
+            ("clear", None, None, None),
+        ] {
+            let mut args = json!({"atom_id":"[M42]", "updated_at":M42_UPDATED_AT, "source_role":role});
+            let mut patch = json!({"displayed_summary":"Owner saved text", "edited_by":"atomic:agent", "source_role":role});
+            if let Some(id) = id {
+                args["source_entity_id"] = json!(id);
+                patch["source_entity_id"] = json!(id);
+            }
+            Mock::given(method("PATCH")).and(path(format!("/memory/{M42_ID}"))).and(body_json(patch))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "id":M42_ID, "summary":"Owner saved text", "updated_at":"2026-01-02T12:00:00Z",
+                    "source_role":role, "speaker_id":id, "speaker_label":label
+                }))).expect(1).mount(&server).await;
+            let reply = session.execute(case, "edit_atom", args).await.unwrap();
+            assert!(!reply.is_error, "{}", reply.content);
+            let result: serde_json::Value = serde_json::from_str(&reply.content).unwrap();
+            assert_eq!(result["source"], json!({"source_role":role, "speaker_id":id, "speaker_label":label}));
+            assert_eq!(result["updated_at"], "2026-01-02T12:00:00Z");
         }
     }
 

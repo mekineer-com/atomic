@@ -1,5 +1,9 @@
 const memoryTypes = ['episode', 'profile', 'social', 'knowledge', 'behavior'];
 
+export function MemorySource({ memory }: { memory: { source_role?: string | null; speaker_label?: string | null } }) {
+  return <span>Source: {[memory.source_role, memory.speaker_label].filter(Boolean).join(' / ') || 'unknown'}</span>;
+}
+
 export function MemoryType({ value, onChange, disabled }: {
   value: string;
   onChange: (type: string) => void;

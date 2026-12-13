@@ -129,9 +129,10 @@ it('clears a memory day without resending the wording', async () => {
 });
 
 describe('AtomReader stale snapshots', () => {
-  it('keeps a read-only draft when only the memory type changed elsewhere', async () => {
+  it.each([{ source: 'knowledge' }, { source_role: 'environment', speaker_label: null }, { speaker_id: 'entity:other' }])(
+    'keeps a read-only draft when memory metadata changed elsewhere: %o', async change => {
     const atom = { ...memory('Fictional text', '2026-01-01T00:00:00Z'), source: 'profile', source_role: 'peer', speaker_label: 'Guest' };
-    transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue({ ...atom, source: 'knowledge' });
+    transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue({ ...atom, ...change });
     useUIStore.setState({ tabs: [{ id: 'tab-1', stack: [], stackIndex: 0, ordinal: 1 }], activeTabId: 'tab-1' });
     const container = document.createElement('div');
     const root = createRoot(container);
@@ -142,7 +143,7 @@ describe('AtomReader stale snapshots', () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Fictional draft');
         draft.dispatchEvent(new Event('input', { bubbles: true }));
       });
-      await act(async () => { transport.listeners.get('atom-updated')?.({ ...atom, source: 'knowledge' }); });
+      await act(async () => { transport.listeners.get('atom-updated')?.({ ...atom, ...change }); });
       expect(draft.readOnly).toBe(true);
       expect(draft.value).toBe('Fictional draft');
       expect(container.textContent).toContain('Guest');

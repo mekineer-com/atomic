@@ -284,6 +284,7 @@ pub fn atom_from_node(node: &Value) -> Value {
         "source_url": null,
         "source": node["memory_type"].as_str().or_else(|| node["kind"].as_str()),
         "source_role": node["source_role"].as_str(),
+        "speaker_id": node["speaker_id"].as_str(),
         "speaker_label": node["speaker_label"].as_str(),
         "published_at": node["happened_at"].as_str(),
         "created_at": node["created_at"].as_str().unwrap_or(timestamp),

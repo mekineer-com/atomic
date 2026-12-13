@@ -84,6 +84,7 @@ export interface Tag {
 export interface AtomWithTags extends Atom {
   historical?: boolean;
   source_role?: string | null;
+  speaker_id?: string | null;
   speaker_label?: string | null;
   tags: Tag[];
 }
