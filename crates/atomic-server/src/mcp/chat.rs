@@ -579,7 +579,14 @@ mod tests {
                 required.contains(&json!("dossier_version")),
                 name == "file_memory",
             );
-            if name == "file_memory" {
+            if name == "edit_atom" {
+                assert_eq!(schema["additionalProperties"], false);
+                assert_eq!(schema["properties"]["memory_type"], create["properties"]["memory_type"]);
+                assert_eq!(schema["properties"]["source_entity_id"]["type"], "string");
+                for key in ["day", "source_role"] {
+                    assert_eq!(schema["properties"][key]["type"], json!(["string", "null"]));
+                }
+            } else {
                 let action = &schema["properties"]["action"];
                 assert_eq!(action["type"], "string");
                 assert_eq!(action["enum"], json!(["attach", "detach"]));

@@ -55,8 +55,7 @@ function memuEditableFieldsChanged(before: AtomWithTags, after: AtomWithTags): b
   if (before.content !== after.content) return true;
   if (before.id.startsWith('memory:')) return Boolean(before.historical) !== Boolean(after.historical)
     || before.published_at !== after.published_at || before.source !== after.source
-    || before.source_role !== after.source_role || before.speaker_id !== after.speaker_id
-    || before.speaker_label !== after.speaker_label;
+    || before.source_role !== after.source_role || before.speaker_label !== after.speaker_label;
   if (!before.id.startsWith('category:')) return false;
   return before.title !== after.title
     || (before.description ?? '') !== (after.description ?? '')
@@ -326,7 +325,8 @@ export function AtomReader({
     });
     const onMerge = memoryReader ? transport.subscribe<EntityMergedEvent>('memu-entity-merged', ({ keep_id, duplicate_id }) => {
       const displayed = atomRef.current;
-      if (!displayed || displayed.entity_ids?.some(id => id === `entity:${keep_id}` || id === `entity:${duplicate_id}`)) {
+      if (!displayed || displayed.speaker_id === `entity:${duplicate_id}`
+        || displayed.entity_ids?.some(id => id === `entity:${keep_id}` || id === `entity:${duplicate_id}`)) {
         void refreshAtom().catch(console.error);
       }
     }) : null;

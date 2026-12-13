@@ -297,6 +297,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
         edit.description = "Edit memory or dossier wording with edits. For memories, you can also change the type, day or source independently. Use the latest receipt for this record. If it changed, reread it with get_atom and reconsider.".into();
         edit.parameters["required"] = json!(["atom_id"]);
+        edit.parameters["additionalProperties"] = json!(false);
         edit.parameters["properties"]["memory_type"] = memory_type;
         edit.parameters["properties"]["day"] = json!({"type":["string","null"],"description":"For a memory, set the day of the experience (YYYY-MM-DD) or pass null to clear it. Omit to keep it."});
         edit.parameters["properties"]["source_role"] = json!({
@@ -1621,6 +1622,15 @@ async fn execute_edit_atom(
                 .to_string()
                 .into());
         }
+        let mut payload = json!({});
+        for (key, value) in tool_args.as_object().ok_or_else(|| "Expected edit_atom arguments".to_string())? {
+            match key.as_str() {
+                "atom_id" | "edits" | "updated_at" | "dossier_version" => {}
+                "day" | "memory_type" | "source_role" | "source_entity_id" => payload[key] = value.clone(),
+                "speaker_id" => return Err("Use source_entity_id with source_role, not speaker_id.".to_string().into()),
+                _ => return Err(format!("Unknown edit_atom field: {key}").into()),
+            }
+        }
         let Some(mut existing) = fetch_memu_node(config, atom_id).await? else {
             return Ok(None);
         };
@@ -1642,14 +1652,8 @@ async fn execute_edit_atom(
         let day = tool_args.get("day");
         let memory_type = tool_args.get("memory_type");
         let source_role = tool_args.get("source_role");
-        let mut payload = json!({});
-        for key in ["day", "memory_type", "source_role", "source_entity_id"] {
-            if let Some(value) = tool_args.get(key) {
-                if endpoint != "memory" {
-                    return Err(format!("{key} is only editable on memories.").into());
-                }
-                payload[key] = value.clone();
-            }
+        if endpoint != "memory" && payload != json!({}) {
+            return Err("Only memories have an editable day, type or source.".to_string().into());
         }
         let summary = if let Some(edits) = tool_args.get("edits") {
             let edits: Vec<AtomEditOperation> = serde_json::from_value(edits.clone())
@@ -7615,6 +7619,11 @@ mod tests {
             .expect(2).mount(&server).await;
         let mut session = ChatToolSession::new(core.storage.clone(), "test".into(), vec![], HashMap::new(),
             Some(config), None, None, None, Arc::new(|_| {}));
+        let typo = session.execute("typo", "edit_atom", json!({
+            "atom_id":"[M42]", "updated_at":M42_UPDATED_AT, "source_role":"peer", "speaker_id":"entity:guide"
+        })).await.unwrap();
+        assert!(typo.is_error && typo.content.contains("speaker_id"));
+        assert!(server.received_requests().await.unwrap().is_empty());
         for (case, role, id, label) in [
             ("named", Some("peer"), Some("entity:guide"), Some("Guide")),
             ("clear", None, None, None),

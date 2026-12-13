@@ -106,30 +106,65 @@ describe('AtomReader historical memories', () => {
   });
 });
 
-it('clears a memory day without resending the wording', async () => {
+it.each(['day', 'type'])('saves just the memory %s without resending the wording', async field => {
   const atom = { ...memory('Fictional visit', '2026-01-01T00:00:00Z'), source: 'social',
     approved_at: '2026-01-01T00:00:00Z', published_at: '2024-02-29T00:00:00+12:00' };
-  transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue({ ...atom, published_at: null });
+  const changes = field === 'day' ? { day: null } : { memory_type: 'knowledge' };
+  transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue(
+    field === 'day' ? { ...atom, published_at: null } : { ...atom, source: 'knowledge' });
   const container = document.createElement('div');
   const root = createRoot(container);
   try {
-    await act(async () => { root.render(<AtomReader atomId={atom.id} viewKey="correct-day" />); });
+    await act(async () => { root.render(<AtomReader atomId={atom.id} viewKey={`correct-${field}`} />); });
     const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
     expect(day.value).toBe('2024-02-29');
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(day, '');
-      day.dispatchEvent(new Event('input', { bubbles: true }));
+      if (field === 'day') {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(day, '');
+        day.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        const type = container.querySelector<HTMLSelectElement>('select[aria-label="Memory type"]')!;
+        type.value = 'knowledge';
+        type.dispatchEvent(new Event('change', { bubbles: true }));
+      }
     });
     await act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent === 'Save')!.click(); });
     expect(transport.invoke).toHaveBeenCalledWith('update_memory_summary',
-      { id: atom.id, day: null, displayed_summary: atom.content });
+      { id: atom.id, ...changes, displayed_summary: atom.content });
   } finally {
     await act(async () => { root.unmount(); });
   }
 });
 
 describe('AtomReader stale snapshots', () => {
-  it.each([{ source: 'knowledge' }, { source_role: 'environment', speaker_label: null }, { speaker_id: 'entity:other' }])(
+  it('updates a clean day and type, then protects a type draft against an outside date edit', async () => {
+    const original = { ...memory('Fictional text', '2026-01-01T00:00:00Z'), source: 'profile' };
+    const edited = { ...original, source: 'knowledge', published_at: '2024-02-29' };
+    transport.invoke.mockResolvedValueOnce(original).mockResolvedValueOnce(edited)
+      .mockResolvedValueOnce({ ...edited, published_at: null });
+    useUIStore.setState({ tabs: [{ id: 'tab-1', stack: [], stackIndex: 0, ordinal: 1 }], activeTabId: 'tab-1' });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<ReaderHarness />); });
+      const refresh = () => act(async () => { transport.listeners.get('atom-updated')?.({ id: original.id }); });
+      await refresh();
+      const type = container.querySelector<HTMLSelectElement>('select[aria-label="Memory type"]')!;
+      expect(type.value).toBe('knowledge');
+      expect(container.querySelector<HTMLInputElement>('input[type="date"]')?.value).toBe('2024-02-29');
+      await act(async () => {
+        type.value = 'episode';
+        type.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await refresh();
+      expect(type.value).toBe('episode');
+      expect(type.disabled).toBe(true);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
+  it.each([{ source: 'knowledge' }, { source_role: 'environment', speaker_label: null }, { published_at: '2024-02-29' }])(
     'keeps a read-only draft when memory metadata changed elsewhere: %o', async change => {
     const atom = { ...memory('Fictional text', '2026-01-01T00:00:00Z'), source: 'profile', source_role: 'peer', speaker_label: 'Guest' };
     transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue({ ...atom, ...change });
@@ -861,10 +896,11 @@ describe.each(['memory', 'category'])('AtomReader %s link draft protection', kin
     return textarea;
   };
 
-  if (kind === 'memory') it('refreshes merged entity labels without disturbing an open wording draft', async () => {
-    const original = originalValue();
+  if (kind === 'memory') it.each([false, true])('refreshes a merge without disturbing an open wording draft (speaker only: %s)', async speakerOnly => {
+    const original = { ...originalValue(), ...(speakerOnly ? { entity_ids: [], entity_names: [], speaker_id: 'entity:old' } : {}) };
     transport.invoke.mockResolvedValueOnce(original)
-      .mockResolvedValueOnce({ ...original, entity_ids: ['entity:keeper'], entity_names: ['Keeper link'] });
+      .mockResolvedValueOnce(speakerOnly ? { ...original, speaker_id: 'entity:keeper' }
+        : { ...original, entity_ids: ['entity:keeper'], entity_names: ['Keeper link'] });
     const { container, root } = await mount(original.id);
     try {
       const textarea = await edit(container);
@@ -875,7 +911,8 @@ describe.each(['memory', 'category'])('AtomReader %s link draft protection', kin
       await act(async () => {
         transport.listeners.get('memu-entity-merged')?.({ keep_id: 'keeper', duplicate_id: 'old' });
       });
-      expect(container.querySelector('[data-entity-links]')?.textContent).toBe('Keeper link');
+      expect(transport.invoke).toHaveBeenCalledTimes(2);
+      if (!speakerOnly) expect(container.querySelector('[data-entity-links]')?.textContent).toBe('Keeper link');
       expect(textarea.value).toBe('Fictional draft');
       expect(textarea.readOnly).toBe(false);
       expect(container.querySelector('[data-picker-active="true"]')).not.toBeNull();
