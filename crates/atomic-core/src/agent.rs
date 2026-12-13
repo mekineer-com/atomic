@@ -1125,7 +1125,7 @@ async fn execute_get_atom(
     limit: usize,
     scope_tag_ids: &[String],
     memu_tool_config: Option<&MemuToolConfig>,
-) -> Result<Option<(String, String, Option<i64>)>, String> {
+) -> Result<Option<(String, String, Option<i64>, Option<String>)>, String> {
     if let Some(config) = memu_tool_config.filter(|_| is_memu_id(atom_id) || atom_id.starts_with("memory-ref:")) {
         if let Some(id) = atom_id.strip_prefix("entity:") {
             let url = memu_tool_url(config, &["integration", "atomic", "entities", id])?;
@@ -1142,14 +1142,14 @@ async fn execute_get_atom(
                 for m in d.memories {
                     lines.push(format!("{}: {}", m.memory_ref.unwrap_or(m.id), m.summary));
                 }
-                (d.entity.atom_id, slice_text(&lines.join("\n"), offset, limit), None)
+                (d.entity.atom_id, slice_text(&lines.join("\n"), offset, limit), None, None)
             }));
         }
         return Ok(fetch_memu_node(config, atom_id)
             .await?
             .map(|node| {
                 let content = slice_text(&render_memu_node(&node), offset, limit);
-                (node.id, content, node.memory_ref)
+                (node.id, content, node.memory_ref, Some(node.summary))
             }));
     }
     if !atom_matches_scope(storage, atom_id, scope_tag_ids).await? {
@@ -1166,7 +1166,7 @@ async fn execute_get_atom(
         return Ok(None);
     };
 
-    Ok(Some((atom_id.to_string(), slice_text(&content, offset, limit), None)))
+    Ok(Some((atom_id.to_string(), slice_text(&content, offset, limit), None, None)))
 }
 
 fn parse_optional_string_arg(args: &serde_json::Value, key: &str) -> Option<String> {
@@ -3015,11 +3015,12 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some((resolved_id, content, reference))) => {
+                    Ok(Some((resolved_id, content, reference, summary))) => {
+                        let prose = summary.as_deref().map(str::trim).unwrap_or(&content);
                         let citation_index = self.add_citation(
                             resolved_id.clone(),
                             None,
-                            content.chars().take(200).collect(),
+                            prose.chars().take(200).collect(),
                             reference,
                         );
                         let marker = citation_marker(citation_index, reference);
@@ -4727,6 +4728,7 @@ mod tests {
         let receipt = |content: &str| content.lines().find_map(|line| line.strip_prefix("dossier_version: ")).unwrap().to_string();
         let read = session.execute("read", "get_atom", json!({"atom_id":"category:c1"})).await.unwrap();
         assert!(!read.is_error && !read.content.contains("summaries_revision"));
+        assert_eq!(session.citations.last().unwrap().excerpt, "Notes [M42]");
         let version = receipt(&read.content);
         assert_eq!(version, C1_VERSION);
         let file_args = json!({
@@ -4862,6 +4864,7 @@ mod tests {
         let read = session.execute("read-m42", "get_atom", json!({"atom_id":"[M42]"})).await.unwrap();
         assert!(!read.is_error, "{}", read.content);
         assert!(read.content.contains("[M42]") && !read.content.contains(M42_ID));
+        assert_eq!(session.citations.last().unwrap().excerpt, "Owner saved text");
         assert!(session.citations.iter().any(|citation|
             citation.atom_id == M42_ID && citation.memory_ref == Some(42)));
         let legacy = session.execute("legacy-m42", "get_atom", json!({"atom_id":"memory-ref:M42"})).await.unwrap();
@@ -7750,7 +7753,7 @@ mod tests {
         assert!(matches!(edit(&dossier).await, Err(EditAtomError::Failed(e)) if e.contains("dossier_version")));
         assert!(server.received_requests().await.unwrap().iter().all(|request| request.method.as_str() == "GET"));
 
-        let (_, members, _) = execute_get_atom(&core.storage, "category:c1", 8, 3, &[], Some(&config))
+        let (_, members, _, _) = execute_get_atom(&core.storage, "category:c1", 8, 3, &[], Some(&config))
             .await.unwrap().unwrap();
         assert!(members.contains("Call get_atom again with offset=11"));
         assert!(members.contains("[M42] | Active | cited\nFiled text"));

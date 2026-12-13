@@ -75,18 +75,14 @@ export function ChatMessage({ message, isStreaming = false, onViewAtom, searchQu
 
   const { citationMap, sources } = useMemo(() => {
     const citationMap = new Map<string, ChatCitation>();
-    const seenMemories = new Set<string>();
-    const sources = (message.citations || []).filter((citation) => {
+    const sources = new Map<string, ChatCitation>();
+    for (const citation of message.citations || []) {
       const label = citationLabel(citation.citation_index, citation.memory_ref);
-      if (citation.memory_ref != null) {
-        const key = `${label}:${citation.atom_id}`;
-        if (seenMemories.has(key)) return false;
-        seenMemories.add(key);
-      }
+      // A read followed by an edit keeps one source, with the later excerpt.
+      sources.set(citation.memory_ref == null ? citation.id : `${label}:${citation.atom_id}`, citation);
       citationMap.set(`[${label}]`, citation);
-      return true;
-    });
-    return { citationMap, sources };
+    }
+    return { citationMap, sources: [...sources.values()] };
   }, [message.citations]);
 
   const handleCitationClick = (citation: ChatCitation, element: HTMLElement) => {

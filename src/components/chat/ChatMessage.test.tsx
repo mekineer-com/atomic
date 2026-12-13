@@ -65,6 +65,21 @@ it('links only issued markers and opens the canonical atom from inline and Sourc
   }
 });
 
+it('uses the latest excerpt from the same reply for both the inline marker and Sources', () => {
+  const onViewAtom = render('Memory [M42].', [
+    { ...citation(1, 'memory:atlas', 42), excerpt: 'kind: memory' },
+    { ...citation(2, 'memory:atlas', 42), excerpt: 'The atlas lists the tides.' },
+  ]);
+  expect(buttons('button[title="kind: memory"]')).toHaveLength(0);
+  for (const selector of ['sup button', 'button[title="The atlas lists the tides."]']) {
+    act(() => buttons(selector)[0].click());
+    const preview = document.querySelector('[data-modal="true"]')!;
+    expect(preview.textContent).toContain('The atlas lists the tides.');
+    act(() => preview.querySelector('button')!.click());
+    expect(onViewAtom).toHaveBeenLastCalledWith('memory:atlas', 'The atlas lists the tides.');
+  }
+});
+
 it('deduplicates Sources by memory marker and atom ID without merging numbered sources', () => {
   render('Answer [M42] [1] [2].', [
     citation(3, 'memory-id', 42), citation(4, 'memory-id', 42),
