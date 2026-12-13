@@ -624,6 +624,7 @@ describe('PendingReviewPanel', () => {
     transport.invoke.mockResolvedValue({
       items: [{
         id: 'memory:m1', memory_ref: 42, summary: 'old memory', memory_type: 'knowledge',
+        happened_at: '2026-04-09T00:00:00+00:00', category_names: ['Test dossier'],
         dossier_usages: [{ id: 'category:c1', name: 'Test dossier', cited: false }],
       }],
       categories: [],
@@ -635,6 +636,8 @@ describe('PendingReviewPanel', () => {
 
     await act(async () => { root.render(<PendingReviewPanel onStale={onStale} />); });
     expect(container.textContent).toContain('M42Used byTest dossier');
+    expect(container.textContent?.match(/Test dossier/g)).toHaveLength(1);
+    expect(container.querySelector('time')?.textContent).toBe('2026-04-09');
     await act(async () => {
       transport.listeners.get('atom-updated')?.({
         id: 'memory:m1', content: 'external memory', approved_at: null,
@@ -681,8 +684,10 @@ describe('PendingReviewPanel', () => {
         const change = normalizeServerEvent({ type: 'MemuMemoryEdited', atom: {
           id: 'memory:m2', content: after, previous_summary: before, approved_at: null,
           memory_ref: 27, source: 'knowledge', tags: [], dossier_usages: [],
+          published_at: '2026-05-10T23:30:00-05:00',
         } })!;
         await act(async () => { transport.listeners.get(change.event)?.(change.payload); });
+        expect(container.querySelector('time')?.textContent).toBe('2026-05-10');
         expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Before last edit"]')?.value).toBe(before);
         expect(container.querySelector<HTMLTextAreaElement>('[aria-label="After"]')?.value).toBe(after);
         expect([...container.querySelectorAll('button')].find(button => button.textContent === 'M27')?.title).toBe(after);

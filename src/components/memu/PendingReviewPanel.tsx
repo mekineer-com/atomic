@@ -11,8 +11,7 @@ type MemoryReview = {
   summary: string;
   previous_summary?: string;
   memory_type: string;
-  category_ids?: string[];
-  category_names?: string[];
+  happened_at?: string | null;
   dossier_usages?: DossierUsage[];
   similar_to?: string[];
   similarity?: number;
@@ -21,8 +20,7 @@ type MemoryReview = {
 function memoryReview(atom: AtomWithTags): MemoryReview {
   return {
     id: atom.id, summary: atom.content, memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
-    category_ids: atom.tags.map(tag => tag.id.slice('category:'.length)),
-    category_names: atom.tags.map(tag => tag.name), dossier_usages: atom.dossier_usages,
+    happened_at: atom.published_at, dossier_usages: atom.dossier_usages,
   };
 }
 
@@ -86,16 +84,7 @@ function patchDossierUsage(item: MemoryReview, category: DossierChangeDetail): M
     cited: Boolean(citation), ref: citation?.ref ?? member?.memory_ref,
   });
   dossier_usages.sort((a, b) => a.name.localeCompare(b.name));
-  const rawId = category.id.slice('category:'.length);
-  const filings = (item.category_ids ?? []).flatMap((id, index) => id === rawId
-    ? [] : [{ id, name: item.category_names![index] }]);
-  if (member) filings.push({ id: rawId, name: category.label ?? category.id });
-  filings.sort((a, b) => a.name.localeCompare(b.name));
-  return {
-    ...item, dossier_usages,
-    category_ids: filings.map(({ id }) => id),
-    category_names: filings.map(({ name }) => name),
-  };
+  return { ...item, dossier_usages };
 }
 
 type PendingReviews = {
@@ -564,7 +553,7 @@ function MemoryRow({
     >
       <div className="mb-2 flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
         <span className="rounded-full border border-[var(--color-border)] px-2 py-0.5">{item.memory_type}</span>
-        <span>{item.category_names?.join(', ')}</span>
+        {item.happened_at && <time title="Happened on">{item.happened_at.slice(0, 10)}</time>}
         {item.similarity != null && (
           <span
             className="rounded-full px-2 py-0.5 font-medium"
