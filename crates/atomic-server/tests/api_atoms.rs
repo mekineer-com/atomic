@@ -512,6 +512,7 @@ async fn memu_update_memory(path: web::Path<String>, body: web::Json<Value>) -> 
     assert_eq!(path.as_str(), "m1");
     if body.get("summary").is_none() {
         assert_eq!(body.get("day"), Some(&Value::Null));
+        assert_eq!(body["memory_type"], "knowledge");
     } else {
         assert_eq!(body["summary"], "Updated memory");
         assert!(body.get("day").is_none());
@@ -522,7 +523,9 @@ async fn memu_update_memory(path: web::Path<String>, body: web::Json<Value>) -> 
         "kind": "memory",
         "label": "Memory one",
         "summary": "Updated memory",
-        "memory_type": "episodic",
+        "memory_type": "knowledge",
+        "source_role": "peer",
+        "speaker_label": "Guest",
         "approved_at": "2026-07-05T00:00:00Z",
         "memory_ref": 42,
         "created_at": "2026-07-04T00:00:00Z",
@@ -1303,7 +1306,7 @@ async fn test_memu_review_save_broadcasts_atom_updated() {
         .insert_header(ctx.auth_header())
         .insert_header(("X-OpenAlma-User", "TestOwner"))
         .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-        .set_json(json!({"day":null, "displayed_summary": "Memory summary"}))
+        .set_json(json!({"day":null, "memory_type":"knowledge", "displayed_summary": "Memory summary"}))
         .to_request();
     let resp = actix_test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);
@@ -1316,6 +1319,9 @@ async fn test_memu_review_save_broadcasts_atom_updated() {
         atomic_server::state::ServerEvent::MemuMemoryEdited { atom, user_id, soul_id } => {
             assert_eq!(atom["id"], "memory:m1");
             assert_eq!(atom["content"], "Updated memory");
+            assert_eq!(atom["source"], "knowledge");
+            assert_eq!(atom["speaker_label"], "Guest");
+            assert_eq!(atom["source_role"], "peer");
             assert_eq!(atom["approved_at"], "2026-07-05T00:00:00Z");
             assert_eq!(atom["memory_ref"], 42);
             assert!(atom.get("previous_summary").is_none());

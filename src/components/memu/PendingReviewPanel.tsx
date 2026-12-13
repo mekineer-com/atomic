@@ -4,7 +4,7 @@ import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsag
 import { matchesMemoryScope, reconcileMemoryCreation, type MemoryCreatedEvent } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
 import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
-import { MemoryDay } from './MemoryDay';
+import { MemoryDay, MemoryType } from './MemoryDay';
 
 type MemoryReview = {
   id: string;
@@ -355,7 +355,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         return { ...current, categories, items: [...current.items, edited] };
       }
       return { ...current, categories, items: current.items.map(item => item.id === id
-        ? { ...item, summary: atom.content, happened_at: atom.published_at, ...edited } : item) };
+        ? { ...item, summary: atom.content, memory_type: atom.source ?? item.memory_type, happened_at: atom.published_at, ...edited } : item) };
     });
   }), [markStale]);
 
@@ -525,11 +525,13 @@ function MemoryRow({
   const [busy, setBusy] = useState(false);
   const savedDay = item.happened_at?.slice(0, 10) ?? '';
   const [day, setDay] = useState(savedDay);
-  const edited = summary !== item.summary || day !== savedDay;
+  const [type, setType] = useState(item.memory_type);
+  const edited = summary !== item.summary || day !== savedDay || type !== item.memory_type;
   const cited = item.dossier_usages?.some(usage => usage.cited) ?? false;
   const reviewKey = item.id;
   useEffect(() => setSummary(item.summary), [item.summary]);
   useEffect(() => setDay(savedDay), [savedDay]);
+  useEffect(() => setType(item.memory_type), [item.memory_type]);
   useEffect(() => {
     onDirtyChange(reviewKey, edited);
     return () => onDirtyChange(reviewKey, false);
@@ -555,8 +557,8 @@ function MemoryRow({
       className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3"
       style={accentClass ? { borderLeft: `4px solid ${accentClass.bar}` } : undefined}
     >
-      <div className="mb-2 flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
-        <span className="rounded-full border border-[var(--color-border)] px-2 py-0.5">{item.memory_type}</span>
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
+        <MemoryType value={type} onChange={setType} disabled={disabled || busy} />
         <MemoryDay type={item.memory_type} value={day} onChange={setDay} disabled={disabled || busy} />
         {item.similarity != null && (
           <span
@@ -588,6 +590,7 @@ function MemoryRow({
           id: item.id, displayed_summary: item.summary,
           ...(summary !== item.summary ? { summary } : {}),
           ...(day !== savedDay ? { day: day || null } : {}),
+          ...(type !== item.memory_type ? { memory_type: type } : {}),
         }))}>{edited ? 'Save + approve' : 'Approve'}</button>
         <button disabled={busy || disabled || cited} title={cited ? 'Review current dossier citations before deleting' : undefined} className="rounded border border-red-500/50 px-3 py-1 text-sm text-red-500 transition-colors enabled:hover:border-red-500 enabled:hover:bg-red-500/10 enabled:focus-visible:outline enabled:focus-visible:outline-2 enabled:focus-visible:outline-offset-2 enabled:focus-visible:outline-red-500 disabled:cursor-not-allowed disabled:opacity-[0.45]" onClick={() => run(() => getTransport().invoke('delete_memory', { id: item.id, displayed_summary: item.summary }), true)}>Delete</button>
       </div>

@@ -135,7 +135,7 @@ export const COMMAND_MAP: Record<string, CommandSpec> = {
     method: 'PATCH',
     path: (a) => `/api/memu/reviews/memory/${encodeURIComponent(a.id as string)}`,
     argsMode: 'body',
-    transformArgs: (a) => ({ summary: a.summary, day: a.day, displayed_summary: a.displayed_summary }),
+    transformArgs: (a) => ({ summary: a.summary, day: a.day, memory_type: a.memory_type, displayed_summary: a.displayed_summary }),
   },
   update_category_summary: {
     method: 'PATCH',

@@ -129,6 +129,28 @@ it('clears a memory day without resending the wording', async () => {
 });
 
 describe('AtomReader stale snapshots', () => {
+  it('keeps a read-only draft when only the memory type changed elsewhere', async () => {
+    const atom = { ...memory('Fictional text', '2026-01-01T00:00:00Z'), source: 'profile', source_role: 'peer', speaker_label: 'Guest' };
+    transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue({ ...atom, source: 'knowledge' });
+    useUIStore.setState({ tabs: [{ id: 'tab-1', stack: [], stackIndex: 0, ordinal: 1 }], activeTabId: 'tab-1' });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<ReaderHarness />); });
+      const draft = container.querySelector('textarea')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Fictional draft');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => { transport.listeners.get('atom-updated')?.({ ...atom, source: 'knowledge' }); });
+      expect(draft.readOnly).toBe(true);
+      expect(draft.value).toBe('Fictional draft');
+      expect(container.textContent).toContain('Guest');
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('offers Retry for an initial outage instead of calling the memory missing', async () => {
     transport.invoke.mockRejectedValueOnce(new Error('Fictional service outage'))
       .mockResolvedValueOnce(memory('Recovered fictional prose', '2026-01-01T00:00:00Z'));

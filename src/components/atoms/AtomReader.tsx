@@ -19,7 +19,7 @@ import { readerEditorActions } from '../../lib/reader-editor-bridge';
 import { currentIdentity } from '../../lib/openalma-identity';
 import { DossierMarkdown, DossierUsageLinks, MemoryCitationLinks } from '../memu/DossierMarkdown';
 import { MemoryEntityControls } from '../memu/EntityManager';
-import { MemoryDay } from '../memu/MemoryDay';
+import { MemoryDay, MemoryType } from '../memu/MemoryDay';
 import { atomLinkExtension, type AtomLinkSuggestion, type AtomLinkSuggestionSource } from '../../editor/atom-links';
 import { placeholder } from '@codemirror/view';
 import type {
@@ -54,7 +54,7 @@ const readerScrollPositions = new Map<string, number>();
 function memuEditableFieldsChanged(before: AtomWithTags, after: AtomWithTags): boolean {
   if (before.content !== after.content) return true;
   if (before.id.startsWith('memory:')) return Boolean(before.historical) !== Boolean(after.historical)
-    || before.published_at !== after.published_at;
+    || before.published_at !== after.published_at || before.source !== after.source;
   if (!before.id.startsWith('category:')) return false;
   return before.title !== after.title
     || (before.description ?? '') !== (after.description ?? '')
@@ -579,6 +579,8 @@ function AtomReaderContent({
   const savedDay = atom.published_at?.slice(0, 10) ?? '';
   const [day, setDay] = useState(savedDay);
   const dayEdited = isMemuMemory && day !== savedDay;
+  const [memoryType, setMemoryType] = useState(atom.source ?? '');
+  const typeEdited = isMemuMemory && memoryType !== (atom.source ?? '');
   const [memuEditing, setMemuEditing] = useState(Boolean(initialEditing));
   const [memuStatus, setMemuStatus] = useState<'idle' | 'saving'>('idle');
   const [memuError, setMemuError] = useState<string | null>(null);
@@ -591,7 +593,7 @@ function AtomReaderContent({
     || memuDescription !== (atom.description ?? '')
     || memuKind !== (atom.category_kind ?? 'topic')
   );
-  const memuEdited = memuSummaryEdited || memuCategoryEdited || dayEdited;
+  const memuEdited = memuSummaryEdited || memuCategoryEdited || dayEdited || typeEdited;
   const memuSummaryApproved = isMemuMemory
     ? Boolean(atom.approved_at)
     : isMemuCategory
@@ -616,8 +618,9 @@ function AtomReaderContent({
     setMemuKind(atom.category_kind ?? 'topic');
     setMemuSummary(atom.content);
     setDay(savedDay);
+    setMemoryType(atom.source ?? '');
     setMemuError(null);
-  }, [atom.id, atom.title, atom.description, atom.category_kind, atom.content, savedDay, retired]);
+  }, [atom.id, atom.title, atom.description, atom.category_kind, atom.content, atom.source, savedDay, retired]);
 
   useEffect(() => {
     onDirtyChange(memuEdited);
@@ -677,6 +680,7 @@ function AtomReaderContent({
     const changes = {
       ...(memuSummaryEdited ? { summary: memuSummary } : {}),
       ...(dayEdited ? { day: day || null } : {}),
+      ...(typeEdited ? { memory_type: memoryType } : {}),
       ...(memuCategoryEdited && memuTitle !== atom.title ? { title: memuTitle } : {}),
       ...(memuCategoryEdited && memuDescription !== (atom.description ?? '') ? { description: memuDescription } : {}),
       ...(memuCategoryEdited && memuKind !== (atom.category_kind ?? 'topic') ? { kind: memuKind } : {}),
@@ -702,7 +706,7 @@ function AtomReaderContent({
       onSavingChange(false);
       setMemuStatus('idle');
     }
-  }, [atom, day, dayEdited, isMemuCategory, isMemuMemory, memuCategoryEdited, memuDescription, memuKind, memuPrimaryDisabled, memuSummary, memuSummaryEdited, memuTitle, onAtomUpdated, onDirtyChange, onSavingChange, runMemuMutation]);
+  }, [atom, day, dayEdited, memoryType, typeEdited, isMemuCategory, isMemuMemory, memuCategoryEdited, memuDescription, memuKind, memuPrimaryDisabled, memuSummary, memuSummaryEdited, memuTitle, onAtomUpdated, onDirtyChange, onSavingChange, runMemuMutation]);
 
   const approveMemuSummary = useCallback(async () => {
     if (memuPrimaryDisabled || (!isMemuMemory && !isMemuCategory)) return;
@@ -973,8 +977,15 @@ function AtomReaderContent({
                 {isMemuMemory || isMemuCategory ? (
                   <>
                     {historical && <p className="text-sm font-medium text-amber-500">Older version (read-only)</p>}
-                    {isMemuMemory && !historical && <MemoryDay type={atom.source} value={day} onChange={setDay}
-                      disabled={retired || memuStatus !== 'idle'} />}
+                    {isMemuMemory && (
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-[var(--color-text-secondary)]">
+                        {historical ? memoryType : <>
+                          <MemoryType value={memoryType} onChange={setMemoryType} disabled={retired || memuStatus !== 'idle'} />
+                          <MemoryDay type={atom.source} value={day} onChange={setDay} disabled={retired || memuStatus !== 'idle'} />
+                        </>}
+                        <span>Source: {[atom.source_role, atom.speaker_label].filter(Boolean).join(' / ') || 'unknown'}</span>
+                      </div>
+                    )}
                     {isMemuCategory && (
                       <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
                         <span className="rounded-full border border-[var(--color-border)] px-2 py-0.5 capitalize">{atom.category_kind ?? 'topic'}</span>

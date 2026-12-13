@@ -619,21 +619,27 @@ describe('PendingReviewPanel', () => {
     await act(async () => { root.unmount(); });
   });
 
-  it('saves a pending memory date and explicitly approves without rewriting the text', async () => {
+  it.each(['day', 'type'])('saves a pending memory %s and explicitly approves without rewriting the text', async field => {
     const item = { id: 'memory:atlas', summary: 'Fictional atlas', memory_type: 'knowledge' };
     transport.invoke.mockResolvedValue({ items: [item], categories: [], soul_summaries: [], summaries_revision: 1 });
     const container = document.createElement('div');
     const root = createRoot(container);
     try {
       await act(async () => { root.render(<PendingReviewPanel />); });
-      const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
       await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(day, '2024-02-29');
-        day.dispatchEvent(new Event('input', { bubbles: true }));
+        if (field === 'day') {
+          const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(day, '2024-02-29');
+          day.dispatchEvent(new Event('input', { bubbles: true }));
+        } else {
+          const type = container.querySelector<HTMLSelectElement>('select[aria-label="Memory type"]')!;
+          type.value = 'episode';
+          type.dispatchEvent(new Event('change', { bubbles: true }));
+        }
       });
       await act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent === 'Save + approve')!.click(); });
       expect(transport.invoke).toHaveBeenCalledWith('update_memory_summary',
-        { id: item.id, displayed_summary: item.summary, day: '2024-02-29' });
+        { id: item.id, displayed_summary: item.summary, ...(field === 'day' ? { day: '2024-02-29' } : { memory_type: 'episode' }) });
     } finally {
       await act(async () => { root.unmount(); });
     }
@@ -659,6 +665,12 @@ describe('PendingReviewPanel', () => {
     expect(container.textContent?.match(/Test dossier/g)).toHaveLength(1);
     const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
     expect(day.value).toBe('2026-04-09');
+    await act(async () => {
+      transport.listeners.get('atom-updated')?.({
+        id: 'memory:m1', content: 'old memory', source: 'profile', approved_at: null, published_at: '2026-04-09',
+      });
+    });
+    expect(container.querySelector<HTMLSelectElement>('select[aria-label="Memory type"]')?.value).toBe('profile');
     await act(async () => {
       transport.listeners.get('atom-updated')?.({
         id: 'memory:m1', content: 'external memory', approved_at: null, published_at: null,

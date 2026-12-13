@@ -293,9 +293,11 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
                 "description":"Source, not who entered it. Peer is another participant; entity is a being not present. Omit if unknown."},
             "day":{"type":"string","description":"Day of the experience (YYYY-MM-DD), if known. Not a date merely mentioned in the text."}
         }, "required":["content","memory_type"], "additionalProperties":false});
+        let memory_type = create.parameters["properties"]["memory_type"].clone();
         let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
-        edit.description = "Edit memory or dossier wording with edits, or a memory date with day, or both. Use the latest receipt for this record. If it changed, reread it with get_atom and reconsider.".into();
+        edit.description = "Edit memory or dossier wording with edits. For memories, you can also change memory_type or day independently. Use the latest receipt for this record. If it changed, reread it with get_atom and reconsider.".into();
         edit.parameters["required"] = json!(["atom_id"]);
+        edit.parameters["properties"]["memory_type"] = memory_type;
         edit.parameters["properties"]["day"] = json!({"type":["string","null"],"description":"For a memory, set the day of the experience (YYYY-MM-DD) or pass null to clear it. Omit to keep it."});
         edit.parameters["properties"]["updated_at"] =
             json!({"type":"string","description":"Required for a memory: copy updated_at from get_atom or a successful edit_atom for this memory."});
@@ -570,6 +572,9 @@ struct MemuNode {
     members: Vec<MemuDossierMember>,
     #[serde(default)]
     memory_type: Option<String>,
+    source_role: Option<String>,
+    speaker_id: Option<String>,
+    speaker_label: Option<String>,
     #[serde(default)]
     happened_at: Option<String>,
     #[serde(default)]
@@ -715,6 +720,15 @@ fn render_memu_node(node: &MemuNode) -> String {
         .filter(|value| !value.is_empty())
     {
         lines.push(format!("memory_type: {}", memory_type));
+        lines.push(format!("source_role: {}", node.source_role.as_deref().unwrap_or("unknown")));
+        if let Some(label) = &node.speaker_label {
+            lines.push(format!("speaker: {label}"));
+        } else if node.speaker_id.is_none() {
+            lines.push("speaker: unknown".into());
+        }
+        if let Some(id) = &node.speaker_id {
+            lines.push(format!("speaker_id: {id}"));
+        }
     }
     if !node.category_names.is_empty() {
         lines.push(format!("categories: {}", node.category_names.join(", ")));
@@ -1618,10 +1632,14 @@ async fn execute_edit_atom(
             "memory"
         };
         let day = tool_args.get("day");
-        if day.is_some() && endpoint != "memory" {
-            return Err("Only memories have an editable day.".to_string().into());
+        let memory_type = tool_args.get("memory_type");
+        if (day.is_some() || memory_type.is_some()) && endpoint != "memory" {
+            return Err("Only memories have a day or memory type.".to_string().into());
         }
         let mut payload = json!({"edited_by": "atomic:agent"});
+        if let Some(value) = memory_type {
+            payload["memory_type"] = value.clone();
+        }
         if let Some(day) = day {
             payload["day"] = day.clone();
         }
@@ -1638,7 +1656,7 @@ async fn execute_edit_atom(
                 return Err("Cannot update an atom to empty content".to_string().into());
             }
             payload["summary"] = json!(summary);
-        } else if day.is_none() {
+        } else if day.is_none() && memory_type.is_none() {
             return Err("Edits did not change the atom content".to_string().into());
         }
 
@@ -1692,9 +1710,13 @@ async fn execute_edit_atom(
         };
         match response.json::<serde_json::Value>().await {
             Ok(node) if node["id"] == atom_id
+                && memory_type.is_none_or(|requested| node.get("memory_type") == Some(requested))
                 && (endpoint == "category" || node["summary"].as_str().map(str::trim) == Some(summary.trim())) =>
             {
                 saved_updated_at = parse_optional_string_arg(&node, "updated_at");
+                if memory_type.is_some() {
+                    existing.memory_type = parse_optional_string_arg(&node, "memory_type");
+                }
                 if day.is_some() {
                     let saved = parse_optional_string_arg(&node, "happened_at");
                     if saved != existing.happened_at {
@@ -3161,6 +3183,9 @@ impl ChatToolSession {
                                     result["dossier_version"] = json!(version);
                                 } else {
                                     result["updated_at"] = json!(updated_at);
+                                    if tool_args.get("memory_type").is_some() {
+                                        result["memory_type"] = json!(atom.atom.source);
+                                    }
                                     if tool_args.get("day").is_some() {
                                         result["day"] = json!(atom.atom.published_at.as_deref().and_then(|s| s.get(..10)));
                                         if !citing_dossiers.is_empty() {
@@ -7548,6 +7573,7 @@ mod tests {
             let edit = get_tools(integrated).into_iter().find(|tool| tool.name == "edit_atom").unwrap();
             assert_eq!(edit.parameters["required"], if integrated { json!(["atom_id"]) } else { json!(["atom_id", "edits"]) });
             assert_eq!(edit.parameters["properties"].get("day").is_some(), integrated);
+            assert_eq!(edit.parameters["properties"].get("memory_type").is_some(), integrated);
             assert!(edit.parameters["properties"].get("summaries_revision").is_none());
             for field in ["updated_at", "dossier_version"] {
                 assert_eq!(edit.parameters["properties"].get(field).is_some(), integrated);
@@ -7559,7 +7585,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_day_edit_reports_citations_without_a_wording_change() {
+    async fn memory_metadata_edit_reports_type_and_date_citations_without_a_wording_change() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
         let dir = TempDir::new().unwrap();
         let core = AtomicCore::open_or_create(dir.path().join("dates.db")).unwrap();
@@ -7568,10 +7594,11 @@ mod tests {
         scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
             .expect(1).mount(&server).await;
         Mock::given(method("PATCH")).and(path(format!("/memory/{M42_ID}")))
-            .and(body_json(json!({"displayed_summary":"Owner saved text", "day":"2024-02-29", "edited_by":"atomic:agent"})))
+            .and(body_json(json!({"displayed_summary":"Owner saved text", "day":"2024-02-29",
+                "memory_type":"knowledge", "edited_by":"atomic:agent"})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": M42_ID, "summary":"Owner saved text", "updated_at":"2026-01-02T12:00:00Z",
-                "happened_at":"2024-02-29T00:00:00+12:00", "dossier_usages":[
+                "memory_type":"knowledge", "happened_at":"2024-02-29T00:00:00+12:00", "dossier_usages":[
                     {"id":"category:c1", "name":"Harbor", "cited":true},
                     {"id":"category:c2", "name":"Travel", "cited":false}]
             }))).expect(1).mount(&server).await;
@@ -7582,11 +7609,12 @@ mod tests {
                 }
             }));
         let reply = session.execute("date", "edit_atom", json!({
-            "atom_id":"[M42]", "updated_at":M42_UPDATED_AT, "day":"2024-02-29"
+            "atom_id":"[M42]", "updated_at":M42_UPDATED_AT, "day":"2024-02-29", "memory_type":"knowledge"
         })).await.unwrap();
         assert!(!reply.is_error, "{}", reply.content);
         let result: serde_json::Value = serde_json::from_str(&reply.content).unwrap();
         assert_eq!(result["day"], "2024-02-29");
+        assert_eq!(result["memory_type"], "knowledge");
         assert_eq!(result["updated_at"], "2026-01-02T12:00:00Z");
         assert_eq!(result["citing_dossiers"], json!(["Harbor (category:c1)"]));
         assert!(result["reminder"].is_string());
@@ -7682,6 +7710,9 @@ mod tests {
             }],
             members: vec![],
             memory_type: Some("episode".to_string()),
+            source_role: Some("peer".into()),
+            speaker_label: Some("Fictional guest".into()),
+            speaker_id: Some("entity:guest".into()),
             happened_at: None,
             created_at: None,
             updated_at: Some("2026-01-01T00:00:01+00:00".to_string()),
@@ -7696,6 +7727,9 @@ mod tests {
         assert!(rendered.contains("Memory: [M42]"));
         assert!(!rendered.contains("memory:m1"));
         assert!(rendered.contains("Older version (read-only)"));
+        assert!(rendered.contains("source_role: peer"));
+        assert!(rendered.contains("speaker: Fictional guest"));
+        assert!(rendered.contains("speaker_id: entity:guest"));
         assert!(rendered.contains("get_atom: [M43]"));
         assert!(rendered.contains("Cited in: Sketches (category:c2)"));
         assert!(rendered.contains("Mentions: Paper Harbor (entity:e1)"));
