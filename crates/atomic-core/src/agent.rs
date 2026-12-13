@@ -695,6 +695,10 @@ fn slice_text(content: &str, offset: usize, limit: usize) -> String {
     format!("{}{}", header, slice)
 }
 
+fn source_entity_id(speaker_id: Option<&str>) -> Option<&str> {
+    speaker_id.filter(|id| id.starts_with("entity:"))
+}
+
 fn render_memu_node(node: &MemuNode) -> String {
     let mut lines = vec![format!("kind: {}", node.kind)];
     if node.memory_ref.is_none() {
@@ -734,8 +738,8 @@ fn render_memu_node(node: &MemuNode) -> String {
         } else if node.speaker_id.is_none() {
             lines.push("speaker: unknown".into());
         }
-        if let Some(id) = &node.speaker_id {
-            lines.push(format!("speaker_id: {id}"));
+        if let Some(id) = source_entity_id(node.speaker_id.as_deref()) {
+            lines.push(format!("source_entity_id: {id}"));
         }
     }
     if !node.category_names.is_empty() {
@@ -1733,8 +1737,11 @@ async fn execute_edit_atom(
                     existing.memory_type = parse_optional_string_arg(&node, "memory_type");
                 }
                 if source_role.is_some() {
-                    saved_source = Some(json!({"source_role":node["source_role"],
-                        "speaker_id":node["speaker_id"], "speaker_label":node["speaker_label"]}));
+                    let mut source = json!({"source_role":node["source_role"], "speaker_label":node["speaker_label"]});
+                    if let Some(id) = source_entity_id(node["speaker_id"].as_str()) {
+                        source["source_entity_id"] = json!(id);
+                    }
+                    saved_source = Some(source);
                 }
                 if day.is_some() {
                     let saved = parse_optional_string_arg(&node, "happened_at");
@@ -7642,7 +7649,10 @@ mod tests {
             let reply = session.execute(case, "edit_atom", args).await.unwrap();
             assert!(!reply.is_error, "{}", reply.content);
             let result: serde_json::Value = serde_json::from_str(&reply.content).unwrap();
-            assert_eq!(result["source"], json!({"source_role":role, "speaker_id":id, "speaker_label":label}));
+            assert_eq!(result["source"]["source_role"], json!(role));
+            assert_eq!(result["source"]["speaker_label"], json!(label));
+            assert_eq!(result["source"].get("source_entity_id"), id.map(|id| json!(id)).as_ref());
+            assert!(result["source"].get("speaker_id").is_none());
             assert_eq!(result["updated_at"], "2026-01-02T12:00:00Z");
         }
     }
@@ -7792,7 +7802,10 @@ mod tests {
         assert!(rendered.contains("Older version (read-only)"));
         assert!(rendered.contains("source_role: peer"));
         assert!(rendered.contains("speaker: Fictional guest"));
-        assert!(rendered.contains("speaker_id: entity:guest"));
+        assert!(rendered.contains("source_entity_id: entity:guest"));
+        assert!(!rendered.contains("speaker_id:"));
+        assert_eq!(source_entity_id(Some("user:reader")), None);
+        assert_eq!(source_entity_id(Some("soul:companion")), None);
         assert!(rendered.contains("get_atom: [M43]"));
         assert!(rendered.contains("Cited in: Sketches (category:c2)"));
         assert!(rendered.contains("Mentions: Paper Harbor (entity:e1)"));
