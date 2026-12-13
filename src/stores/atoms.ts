@@ -236,7 +236,7 @@ interface AtomsStore {
   fetchAtoms: (tagId?: string) => Promise<void>;
   fetchAtomsByTag: (tagId: string) => Promise<void>;
   fetchNextPage: () => Promise<void>;
-  createAtom: (content: string, sourceUrl?: string, tagIds?: string[]) => Promise<AtomWithTags | null>;
+  createAtom: (content: string, sourceUrl?: string, tagIds?: string[], publishedAt?: string) => Promise<AtomWithTags | null>;
   updateAtom: (id: string, content: string, sourceUrl?: string, tagIds?: string[]) => Promise<AtomWithTags>;
   updateAtomContentOnly: (id: string, content: string, sourceUrl?: string, tagIds?: string[], options?: { workspace?: boolean }) => Promise<AtomWithTags>;
   processAtomPipeline: (atomId: string, options?: { workspace?: boolean }) => Promise<void>;
@@ -549,7 +549,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
     }
   },
 
-  createAtom: async (content: string, sourceUrl?: string, tagIds?: string[]) => {
+  createAtom: async (content, sourceUrl, tagIds, publishedAt) => {
     const source = useUIStore.getState().knowledgeSource;
     const identity = source === 'memories' ? currentIdentity() : null;
     const version = memoryListVersion;
@@ -559,6 +559,7 @@ export const useAtomsStore = create<AtomsStore>((set, get) => ({
       const atom = await transport.invoke<AtomWithTags>('create_atom', {
         content,
         sourceUrl: sourceUrl || null,
+        publishedAt,
         tagIds: tagIds || [],
       });
       if (identity) {

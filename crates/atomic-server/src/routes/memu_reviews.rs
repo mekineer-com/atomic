@@ -5,8 +5,15 @@ use atomic_core::agent::MemuCommittedChange;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+// Omitted leaves the day unchanged; an explicit null clears it.
+fn day_patch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct SummaryUpdate {
+    #[serde(default, deserialize_with = "day_patch", skip_serializing_if = "Option::is_none")]
+    pub day: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,7 +306,7 @@ async fn update(
     id: &str,
     body: SummaryUpdate,
 ) -> HttpResponse {
-    if (kind == "memory" && body.summary.is_none())
+    if (kind == "memory" && body.summary.is_none() && body.day.is_none())
         || (kind == "category"
             && body.summary.is_none()
             && body.title.is_none()
@@ -336,6 +343,11 @@ async fn update(
         "approved": true,
         "edited_by": "atomic:user",
     });
+    if kind == "memory" {
+        if let Some(day) = body.day {
+            payload["day"] = day;
+        }
+    }
     if let Some(summary) = body.summary {
         payload["summary"] = summary.into();
     }

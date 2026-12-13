@@ -4,6 +4,7 @@ import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsag
 import { matchesMemoryScope, reconcileMemoryCreation, type MemoryCreatedEvent } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
 import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
+import { MemoryDay } from './MemoryDay';
 
 type MemoryReview = {
   id: string;
@@ -354,7 +355,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         return { ...current, categories, items: [...current.items, edited] };
       }
       return { ...current, categories, items: current.items.map(item => item.id === id
-        ? { ...item, summary: atom.content, ...edited } : item) };
+        ? { ...item, summary: atom.content, happened_at: atom.published_at, ...edited } : item) };
     });
   }), [markStale]);
 
@@ -522,10 +523,13 @@ function MemoryRow({
 }) {
   const [summary, setSummary] = useState(item.summary);
   const [busy, setBusy] = useState(false);
-  const edited = summary !== item.summary;
+  const savedDay = item.happened_at?.slice(0, 10) ?? '';
+  const [day, setDay] = useState(savedDay);
+  const edited = summary !== item.summary || day !== savedDay;
   const cited = item.dossier_usages?.some(usage => usage.cited) ?? false;
   const reviewKey = item.id;
   useEffect(() => setSummary(item.summary), [item.summary]);
+  useEffect(() => setDay(savedDay), [savedDay]);
   useEffect(() => {
     onDirtyChange(reviewKey, edited);
     return () => onDirtyChange(reviewKey, false);
@@ -553,7 +557,7 @@ function MemoryRow({
     >
       <div className="mb-2 flex items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
         <span className="rounded-full border border-[var(--color-border)] px-2 py-0.5">{item.memory_type}</span>
-        {item.happened_at && <time title="Happened on">{item.happened_at.slice(0, 10)}</time>}
+        <MemoryDay type={item.memory_type} value={day} onChange={setDay} disabled={disabled || busy} />
         {item.similarity != null && (
           <span
             className="rounded-full px-2 py-0.5 font-medium"
@@ -580,7 +584,11 @@ function MemoryRow({
         <DossierUsageLinks usages={item.dossier_usages} />
       </div>
       <div className="mt-2 flex gap-2">
-        <button disabled={busy || disabled} className="rounded bg-[var(--color-accent)] px-3 py-1 text-sm text-white transition enabled:hover:brightness-110 enabled:focus-visible:outline enabled:focus-visible:outline-2 enabled:focus-visible:outline-offset-2 enabled:focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-[0.45]" onClick={() => run(() => getTransport().invoke(edited ? 'update_memory_summary' : 'approve_memory', edited ? { id: item.id, summary, displayed_summary: item.summary } : { id: item.id, displayed_summary: item.summary }))}>{edited ? 'Save + approve' : 'Approve'}</button>
+        <button disabled={busy || disabled} className="rounded bg-[var(--color-accent)] px-3 py-1 text-sm text-white transition enabled:hover:brightness-110 enabled:focus-visible:outline enabled:focus-visible:outline-2 enabled:focus-visible:outline-offset-2 enabled:focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-[0.45]" onClick={() => run(() => getTransport().invoke(edited ? 'update_memory_summary' : 'approve_memory', {
+          id: item.id, displayed_summary: item.summary,
+          ...(summary !== item.summary ? { summary } : {}),
+          ...(day !== savedDay ? { day: day || null } : {}),
+        }))}>{edited ? 'Save + approve' : 'Approve'}</button>
         <button disabled={busy || disabled || cited} title={cited ? 'Review current dossier citations before deleting' : undefined} className="rounded border border-red-500/50 px-3 py-1 text-sm text-red-500 transition-colors enabled:hover:border-red-500 enabled:hover:bg-red-500/10 enabled:focus-visible:outline enabled:focus-visible:outline-2 enabled:focus-visible:outline-offset-2 enabled:focus-visible:outline-red-500 disabled:cursor-not-allowed disabled:opacity-[0.45]" onClick={() => run(() => getTransport().invoke('delete_memory', { id: item.id, displayed_summary: item.summary }), true)}>Delete</button>
       </div>
     </article>

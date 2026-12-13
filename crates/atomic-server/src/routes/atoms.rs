@@ -448,6 +448,7 @@ pub async fn create_atom(
         return match memu_proxy::memu_json(
             client.post(url).json(&serde_json::json!({
                 "text": req.content,
+                "day": req.published_at,
                 "user_id": config.user_id,
                 "soul_id": config.soul_id,
             })),

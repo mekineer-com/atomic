@@ -592,7 +592,7 @@ export function EntityReader({ entityId, active = true, onChanged, onDeleted, on
                   <div className="mb-1 flex gap-2 text-xs text-[var(--color-text-tertiary)]">
                     {memory.memory_ref && <span>{memory.memory_ref}</span>}
                     <span>{memory.memory_type}</span>
-                    <span>{shortDate(memory.happened_at ?? memory.created_at)}</span>
+                    <span>{memory.happened_at?.slice(0, 10) ?? shortDate(memory.created_at)}</span>
                   </div>
                   <p className="text-sm leading-relaxed text-[var(--color-text-primary)]">{memory.summary}</p>
                 </button>

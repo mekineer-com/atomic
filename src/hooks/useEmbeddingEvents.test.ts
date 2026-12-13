@@ -79,7 +79,8 @@ it.each([true, false])('inserts committed memories once (HTTP first: %s)', async
     expect(useAtomsStore.getState().atoms).toEqual([]);
     useAtomsStore.setState({ currentTagFilter: null });
     if (!httpFirst) await act(async () => publish(approved));
-    await useAtomsStore.getState().createAtom('A fictional star atlas.');
+    await useAtomsStore.getState().createAtom('A fictional star atlas.', undefined, undefined, '2024-02-29');
+    expect(invoke).toHaveBeenCalledWith('create_atom', expect.objectContaining({ publishedAt: '2024-02-29' }));
     if (httpFirst) await act(async () => publish(approved));
     await act(async () => publish(pending));
     await act(async () => publish(pending));

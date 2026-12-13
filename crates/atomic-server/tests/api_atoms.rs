@@ -333,6 +333,7 @@ async fn memu_memory_create(
         "approved_at": "2026-07-04T00:00:00Z",
         "label": "Human memory",
         "summary": body["text"],
+        "happened_at": body["day"],
         "memory_type": "knowledge",
         "created_at": "2026-07-04T00:00:00Z",
         "updated_at": "2026-07-04T00:00:00Z",
@@ -509,7 +510,12 @@ async fn memu_memory(path: web::Path<String>) -> HttpResponse {
 
 async fn memu_update_memory(path: web::Path<String>, body: web::Json<Value>) -> HttpResponse {
     assert_eq!(path.as_str(), "m1");
-    assert_eq!(body["summary"], "Updated memory");
+    if body.get("summary").is_none() {
+        assert_eq!(body.get("day"), Some(&Value::Null));
+    } else {
+        assert_eq!(body["summary"], "Updated memory");
+        assert!(body.get("day").is_none());
+    }
     assert_eq!(body["displayed_summary"], "Memory summary");
     HttpResponse::Ok().json(json!({
         "id": "memory:m1",
@@ -795,7 +801,7 @@ async fn test_integrated_human_create_uses_exact_memu_scope() {
         .insert_header(ctx.auth_header())
         .insert_header(("X-OpenAlma-User", "TestOwner"))
         .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-        .set_json(json!({"content": "  A human-authored memory.  "}))
+        .set_json(json!({"content": "  A human-authored memory.  ", "published_at":"2024-02-29"}))
         .to_request();
     let response = actix_test::call_service(&app, req).await;
     assert_eq!(response.status(), 201);
@@ -806,10 +812,12 @@ async fn test_integrated_human_create_uses_exact_memu_scope() {
     assert_eq!(event.owner(), Some(("TestOwner", "TestSoul")));
     assert!(matches!(event, atomic_server::state::ServerEvent::MemuMemoryCreated { atom: created, .. } if created == atom));
     assert_eq!(atom["content"], "  A human-authored memory.  ");
+    assert_eq!(atom["published_at"], "2024-02-29");
     assert_eq!(
         memu_state.creations.lock().unwrap().as_slice(),
         &[json!({
             "text": "  A human-authored memory.  ",
+            "day": "2024-02-29",
             "user_id": "TestOwner",
             "soul_id": "TestSoul",
         })]
@@ -1295,7 +1303,7 @@ async fn test_memu_review_save_broadcasts_atom_updated() {
         .insert_header(ctx.auth_header())
         .insert_header(("X-OpenAlma-User", "TestOwner"))
         .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-        .set_json(json!({"summary": "Updated memory", "displayed_summary": "Memory summary"}))
+        .set_json(json!({"day":null, "displayed_summary": "Memory summary"}))
         .to_request();
     let resp = actix_test::call_service(&app, req).await;
     assert_eq!(resp.status(), 200);

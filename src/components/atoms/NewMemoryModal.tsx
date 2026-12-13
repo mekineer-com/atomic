@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { useAtomsStore } from '../../stores/atoms';
 import { useUIStore } from '../../stores/ui';
 import { Modal } from '../ui/Modal';
+import { MemoryDay } from '../memu/MemoryDay';
 
 interface NewMemoryModalProps {
   isOpen: boolean;
@@ -11,6 +12,7 @@ interface NewMemoryModalProps {
 
 export function NewMemoryModal({ isOpen, onClose }: NewMemoryModalProps) {
   const [content, setContent] = useState('');
+  const [day, setDay] = useState('');
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -21,6 +23,7 @@ export function NewMemoryModal({ isOpen, onClose }: NewMemoryModalProps) {
   const close = () => {
     if (saving) return;
     setContent('');
+    setDay('');
     onClose();
   };
 
@@ -28,9 +31,10 @@ export function NewMemoryModal({ isOpen, onClose }: NewMemoryModalProps) {
     if (!content.trim() || saving) return;
     setSaving(true);
     try {
-      const atom = await useAtomsStore.getState().createAtom(content);
+      const atom = await useAtomsStore.getState().createAtom(content, undefined, undefined, day || undefined);
       if (atom) useUIStore.getState().openReader(atom.id);
       setContent('');
+      setDay('');
       onClose();
     } catch (error) {
       toast.error('Failed to create memory', { description: String(error) });
@@ -60,6 +64,7 @@ export function NewMemoryModal({ isOpen, onClose }: NewMemoryModalProps) {
         rows={8}
         className="w-full resize-y rounded-md border border-[var(--color-border)] bg-[var(--color-bg-main)] px-3 py-2 text-sm text-[var(--color-text-primary)] outline-none focus:border-[var(--color-accent)]"
       />
+      <MemoryDay type="knowledge" value={day} onChange={setDay} disabled={saving} />
     </Modal>
   );
 }

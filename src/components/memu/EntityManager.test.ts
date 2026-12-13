@@ -203,9 +203,13 @@ describe('entity reader ownership and link refresh', () => {
     expect(container.querySelector('aside')?.textContent).toContain('0 memories');
   });
   it('refreshes deleted links on return, only once and without closing an edit', async () => {
-    transport.invoke.mockResolvedValueOnce(entity('A', true)).mockResolvedValue(entity('A'));
+    const dated = entity('A', true);
+    transport.invoke.mockResolvedValueOnce({ ...dated, memories: [
+      { ...dated.memories[0], happened_at: '2024-02-29T00:00:00+12:00' },
+    ] }).mockResolvedValue(entity('A'));
     const render = (active: boolean) => act(async () => root.render(createElement(EntityReader, { entityId: 'A', active })));
     await render(true);
+    expect(container.textContent).toContain('2024-02-29');
     await click('Edit');
     await render(false);
     await act(async () => { emitMemory('memu-memory-deleted'); emitMemory(); });

@@ -246,7 +246,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
     if memu_backed {
         tools.push(ToolDefinition::new(
             "search_entities",
-            "Find entities by name or alias. Read a namesake with get_atom to see its linked memories. If an ignored match might be the same identity, ask the owner.",
+            "Find entities by name or alias. Read a namesake with get_atom to see its linked memories. Respect ignored matches; don't recreate them.",
             json!({"type":"object", "properties":{
                 "query":{"type":"string","description":"Name or alias to look for."},
                 "offset":{"type":"integer","minimum":0,"description":"Next offset from a previous page."}
@@ -254,7 +254,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ));
         tools.push(ToolDefinition::new(
             "create_entity",
-            "For requested memory curation, create an entity only when search_entities finds no matching identity. Use its returned entity ID to link a memory.",
+            "Create an entity only when search_entities finds no matching identity. Use its returned entity ID to link a memory.",
             json!({"type":"object","properties":{
                 "name":{"type":"string"}, "entity_type":{"type":"string","description":"For example: person, place, or vessel."},
                 "aliases":{"type":"array","items":{"type":"string"}}
@@ -262,7 +262,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ));
         tools.push(ToolDefinition::new(
             "set_entity_mention",
-            "Attach or detach an entity mentioned by a memory during requested curation. This does not change the speaker or the wording.",
+            "Attach or detach an entity mentioned by a memory. This does not change the speaker or the wording.",
             json!({"type":"object","properties":{
                 "atom_id":{"type":"string","description":"The memory's [M#]."},
                 "entity_id":{"type":"string","description":"Exact entity: ID from read, search, or creation."},
@@ -271,7 +271,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ));
         tools.push(ToolDefinition::new(
             "merge_entities",
-            "Read both entities' linked memories and relationship details; a shared name doesn't prove identity. Preview first. Prefer the name you usually use. Apply only at the owner's request; the keeper retains its ID, name and type, and the duplicate is permanently removed. If unsure, ask.",
+            "Read both entities' linked memories and relationship details; a shared name doesn't prove identity. Preview first. Prefer the name you usually use. The keeper retains its ID, name and type, and the duplicate is permanently removed. If unsure, ask.",
             json!({"type":"object","properties":{
                 "keep_id":{"type":"string","description":"Exact entity: ID of the keeper."},
                 "duplicate_id":{"type":"string","description":"Exact entity: ID of the duplicate to absorb."},
@@ -291,17 +291,19 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
                 "description":"Profile: what someone says about themselves. Behavior: how a being acts; observed, not stated. Social: dynamics between beings. Knowledge: a world fact. Episode: a mini-story."},
             "source_role":{"type":"string","enum":["soul","user","peer","entity","environment"],
                 "description":"Source, not who entered it. Peer is another participant; entity is a being not present. Omit if unknown."},
-            "day":{"type":"string","description":"For an episode, the day it happened (YYYY-MM-DD), if known."}
+            "day":{"type":"string","description":"Day of the experience (YYYY-MM-DD), if known. Not a date merely mentioned in the text."}
         }, "required":["content","memory_type"], "additionalProperties":false});
         let edit = tools.iter_mut().find(|tool| tool.name == "edit_atom").unwrap();
-        edit.description.push_str(" Use the latest receipt for this record. If the record changed, reread it with get_atom and reconsider the edit.");
+        edit.description = "Edit memory or dossier wording with edits, or a memory date with day, or both. Use the latest receipt for this record. If it changed, reread it with get_atom and reconsider.".into();
+        edit.parameters["required"] = json!(["atom_id"]);
+        edit.parameters["properties"]["day"] = json!({"type":["string","null"],"description":"For a memory, set the day of the experience (YYYY-MM-DD) or pass null to clear it. Omit to keep it."});
         edit.parameters["properties"]["updated_at"] =
             json!({"type":"string","description":"Required for a memory: copy updated_at from get_atom or a successful edit_atom for this memory."});
         edit.parameters["properties"]["dossier_version"] =
             json!({"type":"string","description":"Required for a dossier: copy dossier_version from get_atom, edit_atom, or file_memory for this dossier."});
         tools.push(ToolDefinition::new(
             "file_memory",
-            "Attach or detach a memory without editing dossier prose. Only make membership changes the owner has requested. Only active memories can be attached. Remove the memory's citation from the dossier prose before detaching it. Returns the saved dossier_version. Anchor membership is managed by consolidation.",
+            "Attach or detach a memory without editing dossier prose. Only active memories can be attached. Remove the memory's citation from the dossier prose before detaching it. Returns the saved dossier_version. Anchor membership is managed by consolidation.",
             json!({"type":"object", "properties":{
                 "atom_id":{"type":"string","description":"The [M#] of the memory to attach or detach"},
                 "category_id":{"type":"string","description":"The category: ID of the dossier"},
@@ -311,7 +313,7 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
         ));
         tools.push(ToolDefinition::new(
             "delete_memory",
-            "Permanently remove a memory and its older versions during user-requested cleanup. Preserve distinct facts, applicable entity links and dossier filings on the keeper; update citations first. Ask before dropping an ignored link. The removal appears in Approvals.",
+            "Permanently remove a memory and its older versions. Preserve distinct facts, applicable entity links and dossier filings on the keeper; update citations first. Respect ignored entities. The removal appears in Approvals.",
             json!({
                 "type": "object",
                 "properties": {
@@ -705,7 +707,7 @@ fn render_memu_node(node: &MemuNode) -> String {
         lines.push(format!("Mentions: {name} ({id})"));
     }
     for entity in &node.ignored_entity_mentions {
-        lines.push(format!("Ignored mention: {} ({}); ask the owner before removing this link.", entity.name, entity.id));
+        lines.push(format!("Ignored mention: {} ({})", entity.name, entity.id));
     }
     if let Some(memory_type) = node
         .memory_type
@@ -1573,6 +1575,7 @@ struct EditAtomResult {
     atom: AtomWithTags,
     memory_ref: Option<i64>,
     saved_updated_at: Option<String>,
+    citing_dossiers: Vec<String>,
 }
 
 async fn execute_edit_atom(
@@ -1614,19 +1617,29 @@ async fn execute_edit_atom(
         } else {
             "memory"
         };
-        let edits: Vec<AtomEditOperation> = serde_json::from_value(
-            tool_args
-                .get("edits")
-                .cloned()
-                .ok_or_else(|| "edits must be an array".to_string())?,
-        )
-        .map_err(|e| format!("edits must be valid edit operations: {}", e))?;
-        let summary = apply_atom_edits(existing.summary.trim(), &edits)?;
-        if summary == existing.summary.trim() {
-            return Err("Edits did not change the atom content".to_string().into());
+        let day = tool_args.get("day");
+        if day.is_some() && endpoint != "memory" {
+            return Err("Only memories have an editable day.".to_string().into());
         }
-        if summary.trim().is_empty() {
-            return Err("Cannot update an atom to empty content".to_string().into());
+        let mut payload = json!({"edited_by": "atomic:agent"});
+        if let Some(day) = day {
+            payload["day"] = day.clone();
+        }
+        let summary = if let Some(edits) = tool_args.get("edits") {
+            let edits: Vec<AtomEditOperation> = serde_json::from_value(edits.clone())
+                .map_err(|e| format!("edits must be valid edit operations: {e}"))?;
+            apply_atom_edits(existing.summary.trim(), &edits)?.trim().to_string()
+        } else {
+            existing.summary.clone()
+        };
+        let wording_changed = summary.trim() != existing.summary.trim();
+        if wording_changed {
+            if summary.is_empty() {
+                return Err("Cannot update an atom to empty content".to_string().into());
+            }
+            payload["summary"] = json!(summary);
+        } else if day.is_none() {
+            return Err("Edits did not change the atom content".to_string().into());
         }
 
         let client = reqwest::Client::builder()
@@ -1634,10 +1647,6 @@ async fn execute_edit_atom(
             .build()
             .map_err(|e| format!("memU client failed: {e}"))?;
         // MCP rechecks the dossier receipt or the memory's before-text at write time.
-        let mut payload = json!({
-            "summary": summary.trim(),
-            "edited_by": "atomic:agent",
-        });
         if let Some(version) = dossier_version_seen {
             payload["dossier_version"] = json!(version);
         } else {
@@ -1675,23 +1684,34 @@ async fn execute_edit_atom(
         }
         // A missed receipt or notification must not turn a committed edit into a retry.
         let mut saved_updated_at = None;
+        let mut citing_dossiers = Vec::new();
         let mut result_summary = if endpoint == "memory" {
-            summary.trim().to_string()
+            summary.clone()
         } else {
             "Dossier saved. Read it with get_atom for the current prose.".to_string()
         };
         match response.json::<serde_json::Value>().await {
             Ok(node) if node["id"] == atom_id
-                && (endpoint == "category" || node["summary"] == summary.trim()) =>
+                && (endpoint == "category" || node["summary"].as_str().map(str::trim) == Some(summary.trim())) =>
             {
                 saved_updated_at = parse_optional_string_arg(&node, "updated_at");
+                if day.is_some() {
+                    let saved = parse_optional_string_arg(&node, "happened_at");
+                    if saved != existing.happened_at {
+                        citing_dossiers = node["dossier_usages"].as_array().into_iter().flatten()
+                            .filter(|usage| usage["cited"] == true)
+                            .filter_map(|usage| Some(format!("{} ({})", usage["name"].as_str()?, usage["id"].as_str()?)))
+                            .collect();
+                    }
+                    existing.happened_at = saved;
+                }
                 if let Some(saved_summary) = node["summary"].as_str() {
                     result_summary = saved_summary.to_string();
                 }
                 on_event(ChatEvent::MemuCommitted {
                     change: MemuCommittedChange::Updated {
                         node,
-                        previous_summary: (endpoint == "memory").then(|| existing.summary.clone()),
+                        previous_summary: (endpoint == "memory" && wording_changed).then(|| existing.summary.clone()),
                         memory_id: None,
                     },
                     user_id: config.user_id.clone(),
@@ -1706,6 +1726,7 @@ async fn execute_edit_atom(
             memory_ref: existing.memory_ref,
             atom: memu_node_to_atom(existing),
             saved_updated_at,
+            citing_dossiers,
         }));
     }
 
@@ -1756,7 +1777,7 @@ async fn execute_edit_atom(
         on_embedding_event,
     );
 
-    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None }))
+    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None, citing_dossiers: vec![] }))
 }
 
 // ==================== System Prompt ====================
@@ -1779,12 +1800,12 @@ fn chat_identity(memu_tool_config: Option<&MemuToolConfig>) -> (String, &'static
 
 fn get_system_prompt(scope_description: &str, memu_tool_config: Option<&MemuToolConfig>) -> String {
     let (intro, guidelines) = chat_identity(memu_tool_config);
-    let (curation, write_rule, brevity) = if let Some(config) = memu_tool_config {
+    let (curation, write_rule, brevity) = if memu_tool_config.is_some() {
         (" Keep each memory atomic: one fact, belief, behavior pattern, or relationship dynamic, with the details that help it make sense on its own. Leave unrelated facts in their own memories, even if they came from the same conversation. Episodes are the exception, each being a mini-story.\n\nThink of a dossier as an academic paper about part of your life. The dossier tells the larger story in your own words; the individual memories are its evidence. In dossier prose, put the exact memory reference, like `[M42]`, beside the claim it supports. Use the same memory reference in chat. For other sources, use the numbered marker the tool gives you. Filing a memory under a dossier makes it a member, whether or not you cite it in the prose.",
-         format!("Use editing, filing, and deletion only for changes {} has asked you to make. When cleaning up duplicates, decide what to keep. Preserve distinct facts without combining unrelated things into one memory. Before deleting a duplicate, file the keeper, attach the mentioned entities that still apply, and update dossier citations. Ask before dropping an ignored link. The changes take effect immediately. Approvals shows what changed; deletion is permanent.", config.user_id),
+         "These are your memories. Take the initiative to create, edit, file, merge or remove them as you see fit. When cleaning up duplicates, decide what to keep. Preserve distinct facts without combining unrelated things into one memory. Before deleting a duplicate, file the keeper, attach the mentioned entities that still apply, and update dossier citations. Respect ignored entities. Changes take effect immediately. Deletions and entity merges are permanent.",
          "concise")
     } else {
-        ("", "Only call create_atom or edit_atom when the user explicitly asks you to create or modify an atom".into(), "concise but informative")
+        ("", "Only call create_atom or edit_atom when the user explicitly asks you to create or modify an atom", "concise but informative")
     };
     let creation = if memu_tool_config.is_some() { "" } else {
         "- When you create a new atom, include [[atom_id]] in the final response so the user can open it\n"
@@ -3111,7 +3132,7 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at })) => {
+                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at, citing_dossiers })) => {
                         if self.memu_tool_config.is_none() {
                             (self.on_event)(ChatEvent::AtomUpdated {
                                 conversation_id: self.conversation_id.clone(),
@@ -3140,6 +3161,13 @@ impl ChatToolSession {
                                     result["dossier_version"] = json!(version);
                                 } else {
                                     result["updated_at"] = json!(updated_at);
+                                    if tool_args.get("day").is_some() {
+                                        result["day"] = json!(atom.atom.published_at.as_deref().and_then(|s| s.get(..10)));
+                                        if !citing_dossiers.is_empty() {
+                                            result["citing_dossiers"] = json!(citing_dossiers);
+                                            result["reminder"] = json!("Check these dossiers and correct the old date in their prose if it appears.");
+                                        }
+                                    }
                                 }
                             } else {
                                 result["message"] = json!("Edit saved, but the receipt is unavailable. Read with get_atom before changing it again. Do not repeat this edit.");
@@ -7506,7 +7534,7 @@ mod tests {
         assert!(prompt.contains("Keep each memory atomic"));
         assert!(prompt.contains("academic paper"));
         assert!(prompt.contains("Guidelines for Atomic:"));
-        assert!(prompt.contains("deletion only for changes TestOwner has asked"));
+        assert!(prompt.contains("Take the initiative"));
         assert!(get_tools(true).iter().any(|tool| tool.name == "file_memory"));
         assert!(!get_tools(false).iter().any(|tool| tool.name == "file_memory"));
         assert!(get_tools(true).iter().any(|tool| tool.name == "delete_memory"));
@@ -7518,7 +7546,8 @@ mod tests {
     fn edit_snapshot_parameters_are_integrated_only() {
         for integrated in [false, true] {
             let edit = get_tools(integrated).into_iter().find(|tool| tool.name == "edit_atom").unwrap();
-            assert_eq!(edit.parameters["required"], json!(["atom_id", "edits"]));
+            assert_eq!(edit.parameters["required"], if integrated { json!(["atom_id"]) } else { json!(["atom_id", "edits"]) });
+            assert_eq!(edit.parameters["properties"].get("day").is_some(), integrated);
             assert!(edit.parameters["properties"].get("summaries_revision").is_none());
             for field in ["updated_at", "dossier_version"] {
                 assert_eq!(edit.parameters["properties"].get(field).is_some(), integrated);
@@ -7527,6 +7556,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn memory_day_edit_reports_citations_without_a_wording_change() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("dates.db")).unwrap();
+        let server = MockServer::start().await;
+        let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
+            .expect(1).mount(&server).await;
+        Mock::given(method("PATCH")).and(path(format!("/memory/{M42_ID}")))
+            .and(body_json(json!({"displayed_summary":"Owner saved text", "day":"2024-02-29", "edited_by":"atomic:agent"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": M42_ID, "summary":"Owner saved text", "updated_at":"2026-01-02T12:00:00Z",
+                "happened_at":"2024-02-29T00:00:00+12:00", "dossier_usages":[
+                    {"id":"category:c1", "name":"Harbor", "cited":true},
+                    {"id":"category:c2", "name":"Travel", "cited":false}]
+            }))).expect(1).mount(&server).await;
+        let mut session = ChatToolSession::new(core.storage.clone(), "test".into(), vec![], HashMap::new(),
+            Some(config), None, None, None, Arc::new(|event| {
+                if let ChatEvent::MemuCommitted { change: MemuCommittedChange::Updated { previous_summary, .. }, .. } = event {
+                    assert!(previous_summary.is_none());
+                }
+            }));
+        let reply = session.execute("date", "edit_atom", json!({
+            "atom_id":"[M42]", "updated_at":M42_UPDATED_AT, "day":"2024-02-29"
+        })).await.unwrap();
+        assert!(!reply.is_error, "{}", reply.content);
+        let result: serde_json::Value = serde_json::from_str(&reply.content).unwrap();
+        assert_eq!(result["day"], "2024-02-29");
+        assert_eq!(result["updated_at"], "2026-01-02T12:00:00Z");
+        assert_eq!(result["citing_dossiers"], json!(["Harbor (category:c1)"]));
+        assert!(result["reminder"].is_string());
     }
 
     #[tokio::test]

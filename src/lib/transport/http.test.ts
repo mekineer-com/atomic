@@ -138,6 +138,8 @@ describe('HttpTransport cancellation', () => {
     await transport.invoke('update_memory_summary', { id: 'memory:m1', summary: 'new', displayed_summary: 'old' });
     await transport.invoke('approve_memory', { id: 'memory:m1', displayed_summary: 'old' });
     await transport.invoke('delete_memory', { id: 'memory:m1', displayed_summary: 'old' });
+    await transport.invoke('update_memory_summary', { id: 'memory:m1', day: null, displayed_summary: 'old' });
+    expect(JSON.parse(String(fetchMock.mock.calls[3][1].body))).toEqual({ displayed_summary: 'old', day: null });
 
     expect(fetchMock.mock.calls[0][1].body).toBe(JSON.stringify({ summary: 'new', displayed_summary: 'old' }));
     expect(fetchMock.mock.calls[1][1].body).toBe(JSON.stringify({ displayed_summary: 'old' }));

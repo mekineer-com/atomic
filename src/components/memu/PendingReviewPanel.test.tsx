@@ -234,7 +234,7 @@ describe('PendingReviewPanel', () => {
       expect(transport.invoke).toHaveBeenCalledTimes(1);
       await act(async () => { edit(memory.summary); });
       expect(transport.invoke).toHaveBeenCalledTimes(2);
-      expect(container.querySelector('input')?.value).toBe('Loaded from review list');
+      expect(container.querySelector<HTMLInputElement>('input:not([type="date"])')?.value).toBe('Loaded from review list');
     } finally {
       await act(async () => { root.unmount(); });
     }
@@ -619,6 +619,26 @@ describe('PendingReviewPanel', () => {
     await act(async () => { root.unmount(); });
   });
 
+  it('saves a pending memory date and explicitly approves without rewriting the text', async () => {
+    const item = { id: 'memory:atlas', summary: 'Fictional atlas', memory_type: 'knowledge' };
+    transport.invoke.mockResolvedValue({ items: [item], categories: [], soul_summaries: [], summaries_revision: 1 });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(day, '2024-02-29');
+        day.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent === 'Save + approve')!.click(); });
+      expect(transport.invoke).toHaveBeenCalledWith('update_memory_summary',
+        { id: item.id, displayed_summary: item.summary, day: '2024-02-29' });
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('updates clean memory rows and retires dirty conflicting rows', async () => {
     const onStale = vi.fn();
     transport.invoke.mockResolvedValue({
@@ -637,12 +657,14 @@ describe('PendingReviewPanel', () => {
     await act(async () => { root.render(<PendingReviewPanel onStale={onStale} />); });
     expect(container.textContent).toContain('M42Used byTest dossier');
     expect(container.textContent?.match(/Test dossier/g)).toHaveLength(1);
-    expect(container.querySelector('time')?.textContent).toBe('2026-04-09');
+    const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
+    expect(day.value).toBe('2026-04-09');
     await act(async () => {
       transport.listeners.get('atom-updated')?.({
-        id: 'memory:m1', content: 'external memory', approved_at: null,
+        id: 'memory:m1', content: 'external memory', approved_at: null, published_at: null,
       });
     });
+    expect(day.value).toBe('');
     const textarea = container.querySelector('textarea')!;
     expect(textarea.value).toBe('external memory');
 
@@ -687,7 +709,7 @@ describe('PendingReviewPanel', () => {
           published_at: '2026-05-10T23:30:00-05:00',
         } })!;
         await act(async () => { transport.listeners.get(change.event)?.(change.payload); });
-        expect(container.querySelector('time')?.textContent).toBe('2026-05-10');
+        expect(container.querySelector<HTMLInputElement>('input[type="date"]')?.value).toBe('2026-05-10');
         expect(container.querySelector<HTMLTextAreaElement>('[aria-label="Before last edit"]')?.value).toBe(before);
         expect(container.querySelector<HTMLTextAreaElement>('[aria-label="After"]')?.value).toBe(after);
         expect([...container.querySelectorAll('button')].find(button => button.textContent === 'M27')?.title).toBe(after);

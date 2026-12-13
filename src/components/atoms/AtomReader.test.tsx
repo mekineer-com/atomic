@@ -106,6 +106,28 @@ describe('AtomReader historical memories', () => {
   });
 });
 
+it('clears a memory day without resending the wording', async () => {
+  const atom = { ...memory('Fictional visit', '2026-01-01T00:00:00Z'), source: 'social',
+    approved_at: '2026-01-01T00:00:00Z', published_at: '2024-02-29T00:00:00+12:00' };
+  transport.invoke.mockResolvedValueOnce(atom).mockResolvedValue({ ...atom, published_at: null });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<AtomReader atomId={atom.id} viewKey="correct-day" />); });
+    const day = container.querySelector<HTMLInputElement>('input[type="date"]')!;
+    expect(day.value).toBe('2024-02-29');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(day, '');
+      day.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent === 'Save')!.click(); });
+    expect(transport.invoke).toHaveBeenCalledWith('update_memory_summary',
+      { id: atom.id, day: null, displayed_summary: atom.content });
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
 describe('AtomReader stale snapshots', () => {
   it('offers Retry for an initial outage instead of calling the memory missing', async () => {
     transport.invoke.mockRejectedValueOnce(new Error('Fictional service outage'))
