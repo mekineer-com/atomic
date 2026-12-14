@@ -4108,6 +4108,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(control.id, ordinary.id);
+        let saved = core.get_conversation(cid).await.unwrap().unwrap();
+        let dialogue = recap_messages(&saved, &control.id);
+        assert!(dialogue.iter().any(|m| m.content.as_deref() == Some(ordinary.content.as_str())));
+        assert!(!dialogue.iter().any(|m| m.content.as_deref() == Some(control.content.as_str())));
         assert_eq!(
             core.estimate_chat_request_tokens(cid, &recap, settings, scope)
                 .await
@@ -7617,14 +7621,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_only_edit_returns_saved_speaker_and_preserves_explicit_null() {
+    async fn source_edit_receipt_exposes_only_entity_ids_and_preserves_explicit_null() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path}};
         let dir = TempDir::new().unwrap();
         let core = AtomicCore::open_or_create(dir.path().join("sources.db")).unwrap();
         let server = MockServer::start().await;
         let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
         scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
-            .expect(2).mount(&server).await;
+            .expect(3).mount(&server).await;
         let mut session = ChatToolSession::new(core.storage.clone(), "test".into(), vec![], HashMap::new(),
             Some(config), None, None, None, Arc::new(|_| {}));
         let typo = session.execute("typo", "edit_atom", json!({
@@ -7632,13 +7636,14 @@ mod tests {
         })).await.unwrap();
         assert!(typo.is_error && typo.content.contains("speaker_id"));
         assert!(server.received_requests().await.unwrap().is_empty());
-        for (case, role, id, label) in [
-            ("named", Some("peer"), Some("entity:guide"), Some("Guide")),
-            ("clear", None, None, None),
+        for (case, role, id, label, entity_id) in [
+            ("named", Some("peer"), Some("entity:guide"), Some("Guide"), Some("entity:guide")),
+            ("soul", Some("soul"), Some("soul:testsoul"), Some("TestSoul"), None),
+            ("clear", None, None, None, None),
         ] {
             let mut args = json!({"atom_id":"[M42]", "updated_at":M42_UPDATED_AT, "source_role":role});
             let mut patch = json!({"displayed_summary":"Owner saved text", "edited_by":"atomic:agent", "source_role":role});
-            if let Some(id) = id {
+            if let Some(id) = entity_id {
                 args["source_entity_id"] = json!(id);
                 patch["source_entity_id"] = json!(id);
             }
@@ -7652,7 +7657,7 @@ mod tests {
             let result: serde_json::Value = serde_json::from_str(&reply.content).unwrap();
             assert_eq!(result["source"]["source_role"], json!(role));
             assert_eq!(result["source"]["speaker_label"], json!(label));
-            assert_eq!(result["source"].get("source_entity_id"), id.map(|id| json!(id)).as_ref());
+            assert_eq!(result["source"].get("source_entity_id"), entity_id.map(|id| json!(id)).as_ref());
             assert!(result["source"].get("speaker_id").is_none());
             assert_eq!(result["updated_at"], "2026-01-02T12:00:00Z");
         }
