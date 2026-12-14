@@ -1420,9 +1420,16 @@ pub fn recreate_vec_chunks_with_dimension(
 }
 
 #[cfg(test)]
+pub(crate) fn create_test_db() -> (Database, tempfile::TempDir) {
+    // Own the whole directory so cleanup includes SQLite WAL and SHM sidecars.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_or_create(dir.path().join("test.db")).unwrap();
+    (db, dir)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
 
     #[test]
     fn test_v15_wipes_legacy_per_db_seed_rows() {
@@ -1438,8 +1445,7 @@ mod tests {
         // *all* migrations including V15), forcibly downgrading the
         // user_version, re-inserting seed rows, then re-running the
         // migration.
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
 
         {
             let conn = db.conn.lock().unwrap();
@@ -1484,8 +1490,7 @@ mod tests {
         // canonical settings store. The V15 seed cleanup is only valid when a
         // registry is attached, so the plain migration path must preserve
         // those rows.
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
 
         {
             let conn = db.conn.lock().unwrap();
@@ -1501,8 +1506,7 @@ mod tests {
 
     #[test]
     fn test_federated_chat_citation_cleanup() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
         let conn = db.conn.lock().unwrap();
 
         conn.execute_batch(
@@ -1538,8 +1542,7 @@ mod tests {
 
     #[test]
     fn test_tables_created() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
         let conn = db.conn.lock().unwrap();
 
         let expected_tables = vec![
@@ -1575,8 +1578,7 @@ mod tests {
 
     #[test]
     fn test_vec_chunks_virtual_table() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
         let conn = db.conn.lock().unwrap();
 
         // Verify vec_chunks virtual table exists
@@ -1592,8 +1594,7 @@ mod tests {
 
     #[test]
     fn test_fts_virtual_table() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
         let conn = db.conn.lock().unwrap();
 
         // Verify atom_chunks_fts virtual table exists
@@ -1609,8 +1610,7 @@ mod tests {
 
     #[test]
     fn test_new_connection() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
+        let (db, _dir) = create_test_db();
 
         // Create a new connection - should work without errors
         let conn2 = db.new_connection().unwrap();

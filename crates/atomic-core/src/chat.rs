@@ -1705,14 +1705,7 @@ pub fn get_conversation_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
-    use tempfile::NamedTempFile;
-
-    fn setup_db() -> (Database, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
-        (db, temp_file)
-    }
+    use crate::db::create_test_db as setup_db;
 
     #[test]
     fn native_usage_requires_complete_normalized_counts_but_old_state_still_reads() {

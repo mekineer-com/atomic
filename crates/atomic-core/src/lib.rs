@@ -5058,27 +5058,26 @@ pub(crate) fn build_tag_tree_with_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use tempfile::TempDir;
 
     /// Test utility: Create a test database with the five default category tags seeded.
     /// (Production code no longer auto-seeds; tests opt in via this helper.)
-    async fn create_test_db() -> (AtomicCore, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = AtomicCore::open_or_create(temp_file.path()).unwrap();
+    async fn create_test_db() -> (AtomicCore, TempDir) {
+        let (db, dir) = create_empty_test_db();
         let defaults: Vec<String> = ["Topics", "People", "Locations", "Organizations", "Events"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         db.configure_autotag_targets(&defaults, &[]).await.unwrap();
-        (db, temp_file)
+        (db, dir)
     }
 
     /// Test utility: Create an empty test database with no seeded tags.
     #[allow(dead_code)]
-    fn create_empty_test_db() -> (AtomicCore, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = AtomicCore::open_or_create(temp_file.path()).unwrap();
-        (db, temp_file)
+    fn create_empty_test_db() -> (AtomicCore, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let db = AtomicCore::open_or_create(dir.path().join("test.db")).unwrap();
+        (db, dir)
     }
 
     #[tokio::test]
@@ -5199,7 +5198,6 @@ mod tests {
     use crate::settings::SettingSource;
     use registry::Registry;
     use std::sync::Arc;
-    use tempfile::TempDir;
 
     /// Build a registry plus N AtomicCore instances bound to that registry,
     /// one per "database". The registry already starts with a "default" DB,

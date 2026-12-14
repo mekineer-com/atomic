@@ -244,12 +244,10 @@ pub fn ensure_default_token(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
-    use tempfile::NamedTempFile;
+    use crate::db::create_test_db;
 
-    fn test_conn() -> (Connection, NamedTempFile) {
-        let temp = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp.path()).unwrap();
+    fn test_conn() -> (Connection, tempfile::TempDir) {
+        let (db, temp) = create_test_db();
         let conn = db.conn.into_inner().unwrap();
         (conn, temp)
     }

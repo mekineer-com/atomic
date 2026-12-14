@@ -1701,15 +1701,8 @@ pub fn get_suggested_wiki_articles(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database as CoreDatabase;
+    use crate::db::create_test_db;
     use crate::providers::structured::lint_schema;
-    use tempfile::NamedTempFile;
-
-    fn create_test_db() -> (CoreDatabase, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = CoreDatabase::open_or_create(temp_file.path()).unwrap();
-        (db, temp_file)
-    }
 
     // ==================== Schema lint regression tests ====================
     //

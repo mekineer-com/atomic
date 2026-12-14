@@ -294,14 +294,7 @@ pub fn get_connection_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
-    use tempfile::NamedTempFile;
-
-    fn create_test_db() -> (Database, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
-        (db, temp_file)
-    }
+    use crate::db::create_test_db;
 
     fn insert_atom(conn: &Connection, id: &str) {
         let now = chrono::Utc::now().to_rfc3339();

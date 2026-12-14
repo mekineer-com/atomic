@@ -351,15 +351,8 @@ pub async fn fetch_merge_suggestions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
+    use crate::db::create_test_db;
     use crate::providers::structured::lint_schema;
-    use tempfile::NamedTempFile;
-
-    fn create_test_db() -> (Database, NamedTempFile) {
-        let temp_file = NamedTempFile::new().unwrap();
-        let db = Database::open_or_create(temp_file.path()).unwrap();
-        (db, temp_file)
-    }
 
     // ==================== Schema lint regression test ====================
 
