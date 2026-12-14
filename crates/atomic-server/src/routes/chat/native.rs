@@ -2374,7 +2374,7 @@ mod tests {
                         let prepared = prepared.unwrap();
                         assert_eq!(prepared.operation, Operation::Continue);
                         assert!(prepared.input.system_prompt.is_none());
-                        assert_eq!(prepared.input.prompt, "Recap the existing sitting\n\n**respond with 5 sentences or fewer**");
+                        assert_eq!(prepared.input.prompt, "[Atomic control, not user dialogue]\nRecap the existing sitting");
                     } else {
                         assert!(
                             prepared.is_err(),
@@ -2482,9 +2482,8 @@ mod tests {
                 assert!(projected.system_prompt.is_none());
                 assert!(projected.prompt.contains(RETRY_CONTINUATION));
                 assert!(!projected.prompt.contains("fictional input"));
-                assert!(projected
-                    .prompt
-                    .ends_with("**respond with 5 sentences or fewer**"));
+                assert!(projected.prompt.contains("**respond with 5 sentences or fewer**"));
+                assert!(!projected.prompt.contains("[User message]"));
                 assert!(tokens > atomic_core::chunking::count_tokens(&projected.prompt));
                 assert_eq!(
                     serde_json::to_value(read_chat(&db, id).await.unwrap()).unwrap(),

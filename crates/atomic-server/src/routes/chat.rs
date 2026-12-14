@@ -178,7 +178,7 @@ pub struct EndMemuSessionBody {
 
 fn atomic_recap_instruction(user_id: &str) -> String {
     format!(
-        "This Atomic session is ending. Write a recap of your activity with {user_id}: what you looked at, what you changed (edits you made and why), ideas rejected or deferred, and follow-ups you want to remember. Write it as yourself, for yourself."
+        "This Atomic session is ending. Write a brief summary of your time with {user_id}. Write it as yourself, for yourself."
     )
 }
 

@@ -145,9 +145,10 @@ async fn fake_chat_completion(body: web::Json<Value>) -> HttpResponse {
 
 async fn fake_chat_completion_with_memu_write_tools(body: web::Json<Value>) -> HttpResponse {
     if body["tools"].is_null() {
-        assert!(body["messages"].as_array().unwrap().iter().any(|message|
-            message["role"] == "user" && message["content"].as_str()
-                .is_some_and(|content| content.starts_with("This Atomic session is ending."))));
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains(
+            "This Atomic session is ending. Write a brief summary of your time with TestOwner. Write it as yourself, for yourself."
+        ));
         return fake_chat_completion(body).await;
     }
     let tool_names: Vec<&str> = body["tools"]

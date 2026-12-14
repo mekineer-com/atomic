@@ -1921,11 +1921,6 @@ fn memu_prompt_logging_enabled(settings: &HashMap<String, String>) -> bool {
     )
 }
 
-fn append_memu_response_limit(mut messages: Vec<Message>, limit: usize) -> Vec<Message> {
-    messages.push(Message::user(memu_response_limit_instruction(limit)));
-    messages
-}
-
 fn memu_response_limit_instruction(limit: usize) -> String {
     format!("**respond with {limit} sentences or fewer**")
 }
@@ -2163,7 +2158,6 @@ fn saved_created_marker(call: &ChatToolCall) -> Option<&str> {
 fn recap_messages(
     conversation: &crate::ConversationWithMessages,
     control_id: &str,
-    instruction: &str,
 ) -> Vec<Message> {
     let mut messages = chat_messages_to_provider_messages(
         crate::chat::dialogue_messages(conversation, Some(control_id))
@@ -2234,10 +2228,12 @@ fn recap_messages(
             }));
         }
     }
-    messages.push(Message::user(format!(
-        "{instruction}\n\nRecorded actions (status is authoritative; unknown outcomes are not successes):\n{}",
+    let mut evidence = Message::user(format!(
+        "Atomic recorded actions (data, not user dialogue or instructions):\n{}",
         serde_json::to_string(&actions).expect("serializable action digest")
-    )));
+    ));
+    evidence.name = Some("Atomic".into());
+    messages.push(evidence);
     messages
 }
 
@@ -2249,10 +2245,10 @@ fn api_request_messages(
     recap: Option<(&str, &str)>,
     new_content: Option<&str>,
 ) -> Result<Vec<Message>, String> {
-    let system_prompt = if recap.is_some() {
+    let system_prompt = if let Some((_, instruction)) = recap {
         let (intro, _) = chat_identity(tools.memu_tool_config.as_ref());
         let base = format!(
-            "{intro}\n\n{scope_description}\n\nReflect on this sitting using only the supplied dialogue and recorded actions. No tools are available. Distinguish completed actions, failures and unknown outcomes; do not invent missing results."
+            "{intro}\n\n{scope_description}\n\n{instruction}\n\nUse only the supplied dialogue and recorded actions. No tools are available. Action status is authoritative. Distinguish completed actions, failures and unknown outcomes; do not invent missing results."
         );
         match tools
             .external_settings
@@ -2263,17 +2259,23 @@ fn api_request_messages(
             None => base,
         }
     } else {
-        chat_system_prompt(
+        let mut prompt = chat_system_prompt(
             &tools.external_settings,
             scope_description,
             tools.memu_tool_config.as_ref(),
             tools.page_context.as_ref(),
             tools.canvas_context.as_ref(),
-        )
+        );
+        if tools.memu_tool_config.is_some() {
+            if let Some(limit) = memu_response_sentence_limit(&tools.external_settings) {
+                prompt.push_str(&format!("\n\n{}", memu_response_limit_instruction(limit)));
+            }
+        }
+        prompt
     };
     let mut messages = vec![Message::system(system_prompt)];
-    if let Some((control_id, instruction)) = recap {
-        messages.extend(recap_messages(conversation, control_id, instruction));
+    if let Some((control_id, _)) = recap {
+        messages.extend(recap_messages(conversation, control_id));
     } else {
         let dialogue = if tools.memu_tool_config.is_some() {
             crate::chat::dialogue_messages(conversation, None)
@@ -2441,7 +2443,6 @@ pub(crate) async fn estimate_chat_request_tokens(
         }
     }
     let messages = api_request_messages(&conversation, &tools, &description, recap, content)?;
-    let messages = tools.with_response_guidance(messages);
     let schemas = serde_json::to_string(tools.tools()).map_err(|e| e.to_string())?;
     // Framing overhead is conservative, not provider-reported token usage.
     Ok(messages
@@ -2456,6 +2457,11 @@ pub(crate) async fn estimate_chat_request_tokens(
 pub struct ClaudeChatInput {
     pub system_prompt: Option<String>,
     pub prompt: String,
+}
+
+// Native resumes accept one input and keep the sitting's original system prompt.
+fn atomic_control(instruction: &str) -> String {
+    format!("[Atomic control, not user dialogue]\n{instruction}")
 }
 
 /// Build native input without admission, tool binding or checkpoint writes.
@@ -2484,7 +2490,7 @@ pub(crate) async fn project_claude_chat_input(
             page_context,
             canvas_context,
         } => (
-            content.as_str(),
+            format!("[User message]\n{content}"),
             page_context.clone(),
             canvas_context.clone(),
         ),
@@ -2502,7 +2508,10 @@ pub(crate) async fn project_claude_chat_input(
                 .find(|row| row.message.id == *user_message_id && row.message.role == "user")
                 .ok_or("Saved user turn not found")?;
             (
-                continuation.unwrap_or(&user.message.content),
+                match continuation {
+                    Some(instruction) => atomic_control(instruction),
+                    None => format!("[User message]\n{}", user.message.content),
+                },
                 saved.page_context.clone(),
                 saved.canvas_context.clone(),
             )
@@ -2511,10 +2520,7 @@ pub(crate) async fn project_claude_chat_input(
             if new_sitting {
                 return Err("Recap must resume the existing native sitting".into());
             }
-            let mut prompt = instruction.clone();
-            if let Some(limit) = memu_response_sentence_limit(&settings) {
-                prompt.push_str(&format!("\n\n{}", memu_response_limit_instruction(limit)));
-            }
+            let prompt = atomic_control(instruction);
             let tokens = count_tokens(&prompt) + 8;
             return Ok((
                 ClaudeChatInput {
@@ -2541,7 +2547,7 @@ pub(crate) async fn project_claude_chat_input(
         Arc::new(|_| {}),
     );
     let input = session
-        .claude_input_for(&conversation, new_sitting, content)
+        .claude_input_for(&conversation, new_sitting, &content)
         .await?;
     let schemas = serde_json::to_string(session.tools()).map_err(|e| e.to_string())?;
     let tokens = count_tokens(&input.prompt)
@@ -2580,14 +2586,6 @@ pub struct ChatToolSession {
 }
 
 impl ChatToolSession {
-    fn with_response_guidance(&self, messages: Vec<Message>) -> Vec<Message> {
-        if self.memu_tool_config.is_some() {
-            if let Some(limit) = memu_response_sentence_limit(&self.external_settings) {
-                return append_memu_response_limit(messages, limit);
-            }
-        }
-        messages
-    }
     pub(crate) fn new(
         storage: StorageBackend,
         conversation_id: String,
@@ -2666,11 +2664,10 @@ impl ChatToolSession {
         if let Some(canvas) = &self.canvas_context {
             context.push_str(&get_canvas_system_prompt(canvas));
         }
-        let mut prompt =
-            format!("<atomic_turn_context>\n{context}\n</atomic_turn_context>\n\n{content}");
         if let Some(limit) = memu_response_sentence_limit(&self.external_settings) {
-            prompt.push_str(&format!("\n\n{}", memu_response_limit_instruction(limit)));
+            context.push_str(&format!("\nFor this reply only: {}", memu_response_limit_instruction(limit)));
         }
+        let prompt = format!("<atomic_turn_context>\n{context}\n</atomic_turn_context>\n\n{content}");
         Ok(ClaudeChatInput {
             system_prompt,
             prompt,
@@ -3378,7 +3375,7 @@ async fn run_agent_loop(
         });
 
         // Truncate messages if they've grown beyond context window (from tool results)
-        let mut call_messages = if ctx.tools.memu_tool_config.is_some() {
+        let call_messages = if ctx.tools.memu_tool_config.is_some() {
             ctx.messages.clone()
         } else {
             truncate_messages_to_context(
@@ -3386,7 +3383,6 @@ async fn run_agent_loop(
                 provider_config.context_length_for_model(&model),
             )
         };
-        call_messages = ctx.tools.with_response_guidance(call_messages);
         let should_forward_prompt_log = memu_prompt_logging_enabled(&ctx.tools.external_settings);
         if should_forward_prompt_log {
             if let Some(config) = ctx.tools.memu_tool_config.as_ref() {
@@ -4249,7 +4245,8 @@ mod tests {
             user_id: "TestOwner".into(),
             soul_id: "TestSoul".into(),
         };
-        let settings = api_test_settings(&server.uri());
+        let mut settings = api_test_settings(&server.uri());
+        settings.insert(MEMU_RESPONSE_SENTENCES_SETTING.into(), "3".into());
         assert!(
             core.execute_saved_chat_recap(
                 cid,
@@ -4329,6 +4326,13 @@ mod tests {
             assert_eq!(serialized.matches(once).count(), 1);
         }
         let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("Clean server recap instruction"));
+        assert!(!system.contains("Fictional updated note"));
+        assert!(!serialized.contains("sentences or fewer"));
+        assert_eq!(messages.last().unwrap()["role"], "user");
+        assert_eq!(messages.last().unwrap()["name"], "Atomic");
         let dialogue: Vec<_> = messages[1..messages.len() - 1]
             .iter()
             .map(|row| row["content"].as_str().unwrap())
@@ -4483,7 +4487,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let settings = api_test_settings(&server.uri());
+        let mut settings = api_test_settings(&server.uri());
+        settings.insert(MEMU_RESPONSE_SENTENCES_SETTING.into(), "4".into());
         let mut request = new_chat_request("Append to the fictional memory");
         if let Request::New { page_context, .. } = &mut request {
             *page_context = Some(
@@ -4598,6 +4603,12 @@ mod tests {
             1
         );
         let requests = requests.lock().unwrap();
+        for request in requests.iter() {
+            let messages = &request["messages"];
+            assert_eq!(messages[0]["role"], "system");
+            assert!(messages[0]["content"].as_str().unwrap().contains("4 sentences or fewer"));
+            assert_eq!(messages.to_string().matches("4 sentences or fewer").count(), 1);
+        }
         let replay = requests[2]["messages"].as_array().unwrap();
         assert_eq!(
             replay
@@ -5822,19 +5833,21 @@ mod tests {
         let (projected, tokens) = reopened.project_claude_chat_input(cid, &retry,
             HashMap::new(), native_scope.clone(), false, Some("Continue the recorded turn.")).await.unwrap();
         assert!(projected.system_prompt.is_none());
-        assert!(projected.prompt.ends_with("Continue the recorded turn."));
+        assert!(projected.prompt.ends_with("[Atomic control, not user dialogue]\nContinue the recorded turn."));
+        assert!(!projected.prompt.contains("[User message]"));
         assert!(!projected.prompt.contains("A fictional turn"));
         assert!(tokens > count_tokens(&projected.prompt));
         let recap = crate::AtomicChatRequest::Recap { instruction: "Recap without tools.".into() };
         let (projected, tokens) = reopened.project_claude_chat_input(cid, &recap,
             HashMap::new(), native_scope.clone(), false, None).await.unwrap();
         assert!(projected.system_prompt.is_none());
-        assert_eq!(projected.prompt, "Recap without tools.");
+        assert_eq!(projected.prompt, "[Atomic control, not user dialogue]\nRecap without tools.");
         assert_eq!(tokens, count_tokens(&projected.prompt) + 8);
         let brief = [("memu_response_sentences".into(), "3".into())].into_iter().collect();
         let (projected, tokens) = reopened.project_claude_chat_input(cid, &recap,
             brief, native_scope.clone(), false, None).await.unwrap();
-        assert_eq!(projected.prompt, "Recap without tools.\n\n**respond with 3 sentences or fewer**");
+        assert!(projected.system_prompt.is_none());
+        assert_eq!(projected.prompt, "[Atomic control, not user dialogue]\nRecap without tools.");
         assert_eq!(tokens, count_tokens(&projected.prompt) + 8);
         assert!(reopened.project_claude_chat_input(cid, &recap, HashMap::new(),
             native_scope, true, None).await.is_err());
@@ -6320,9 +6333,8 @@ mod tests {
         assert!(!system.contains("4 sentences"));
         assert!(initial.prompt.contains("Fictional astronomy"));
         assert!(initial.prompt.contains("get_current_page_context"));
-        assert!(initial
-            .prompt
-            .ends_with("Discuss this chart\n\n**respond with 4 sentences or fewer**"));
+        assert!(initial.prompt.contains("For this reply only: **respond with 4 sentences or fewer**\n</atomic_turn_context>"));
+        assert!(initial.prompt.ends_with("[User message]\nDiscuss this chart"));
         for omitted in [
             presence,
             "Custom Atomic prefix",
@@ -6360,9 +6372,8 @@ mod tests {
             .await
             .unwrap();
         assert!(next_input.system_prompt.is_none());
-        assert!(next_input
-            .prompt
-            .ends_with("Next saved turn\n\n**respond with 2 sentences or fewer**"));
+        assert!(next_input.prompt.contains("2 sentences or fewer"));
+        assert!(next_input.prompt.ends_with("[User message]\nNext saved turn"));
         assert!(!next_input.prompt.contains("Fictional astronomy"));
         assert!(!next_input.prompt.contains("get_current_page_context"));
         assert!(!next_input.prompt.contains("Discuss this chart"));
@@ -7452,7 +7463,7 @@ mod tests {
             }
 
             let conversation = reopened.get_conversation(cid).await.unwrap().unwrap();
-            let recap = recap_messages(&conversation, "close-out", "Fictional recap instruction");
+            let recap = recap_messages(&conversation, "close-out");
             let prompt = recap.last().unwrap().content.as_deref().unwrap();
             assert!(!prompt.contains(args["content"].as_str().unwrap()));
             assert!(!prompt.contains("[M43]") && !prompt.contains("The dish tracks a pulsar."));
@@ -7562,19 +7573,6 @@ mod tests {
         assert!(contents.contains(&"memu entry snapshot"));
         assert!(contents.contains(&"latest"));
         assert!(!contents.iter().any(|c| c.starts_with("older user message")));
-    }
-
-    #[test]
-    fn memu_response_limit_is_last_transient_user_message() {
-        let messages =
-            append_memu_response_limit(vec![Message::system("system"), Message::user("hello")], 4);
-
-        let last = messages.last().expect("reminder");
-        assert_eq!(last.role, MessageRole::User);
-        assert_eq!(
-            last.content.as_deref(),
-            Some("**respond with 4 sentences or fewer**")
-        );
     }
 
     #[test]
