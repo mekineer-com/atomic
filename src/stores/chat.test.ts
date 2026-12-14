@@ -108,6 +108,8 @@ it('recognizes legacy unanswered input without offering standalone or recap Retr
       content: `This Atomic session is ending. Write a recap of your activity${newline}Full Atomic transcript:${newline}Older dialogue` }])).toBeNull();
   }
   expect(chatRetryMessageId({ ...conversation, atomic_chat_state: { backend: 'api', phase: 'open', active: null } }, [user])).toBe(user.id);
+  expect(chatRetryMessageId({ ...conversation, atomic_chat_state: { backend: 'api', phase: 'open', active: null,
+    previous_recap_requests: [user.id] } }, [user])).toBeNull();
 });
 
 it('gates native Retry during unresolved maintenance without confusing it with a reply', () => {
@@ -139,10 +141,49 @@ it.each([true, false])('refreshes Closing state after End fails, initiallyBound=
   expect(invoke.mock.calls.map(([command]) => command)).toEqual(['end_memu_session', 'get_conversation']);
 });
 
+it('keeps the returned preview usable when the following history refresh fails', async () => {
+  const current = { ...useChatStore.getState().currentConversation!, user_id: 'TestOwner', soul_id: 'TestSoul' };
+  useChatStore.setState({ currentConversation: current });
+  const preview = { status: 'preview', preview_id: 'saved', summary: 'A saved recap' };
+  invoke.mockResolvedValueOnce(preview).mockRejectedValueOnce('History read unavailable');
+  expect(await useChatStore.getState().endMemuSession()).toEqual(preview);
+  expect(useChatStore.getState().currentConversation?.id).toBe(current.id);
+});
+
+it('retries a lost confirm without resubmitting choices or reopening review', async () => {
+  const state: AtomicChatState = { backend: 'api', phase: 'closing', active: null, review_pending: true };
+  const current = { ...useChatStore.getState().currentConversation!, atomic_chat_state: state };
+  useChatStore.setState({ currentConversation: current });
+  const saved = { ...current, messages: [], atomic_chat_state: { ...state, review_pending: false } };
+  invoke.mockRejectedValueOnce('Lost acknowledgment').mockResolvedValueOnce(saved)
+    .mockResolvedValueOnce({ status: 'already_ended' })
+    .mockResolvedValueOnce({ ...saved, atomic_chat_state: { ...state, phase: 'closed', review_pending: false } });
+  const { endMemuSession } = useChatStore.getState();
+  await endMemuSession({ action: 'confirm', preview_id: 'saved', send_conversation: true, send_summary: false });
+  expect(useChatStore.getState().error).toBe('Lost acknowledgment');
+  expect(await endMemuSession()).toBeUndefined();
+  expect(invoke.mock.calls[2]).toEqual(['end_memu_session', { conversationId: current.id, action: 'preview' }]);
+  expect(useChatStore.getState().currentConversation?.atomic_chat_state?.phase).toBe('closed');
+  expect(useChatStore.getState().error).toBeNull();
+});
+
+it('ignores a repeated End and a late preview after leaving the conversation', async () => {
+  const current = { ...useChatStore.getState().currentConversation!, user_id: 'TestOwner', soul_id: 'TestSoul' };
+  useChatStore.setState({ currentConversation: current });
+  invoke.mockResolvedValueOnce({ status: 'preview', preview_id: 'late', summary: 'Other chat' });
+  const { endMemuSession } = useChatStore.getState();
+  const pending = endMemuSession();
+  void endMemuSession();
+  useChatStore.setState({ currentConversation: { ...current, id: 'other-chat' } });
+  expect(await pending).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(useChatStore.getState().isEndingSession).toBe(false);
+});
+
 it('keeps a newly bound legacy sitting visible after successful End', async () => {
   const current = { ...useChatStore.getState().currentConversation!, user_id: 'TestOwner', soul_id: 'TestSoul' };
   useChatStore.setState({ currentConversation: current });
-  invoke.mockResolvedValueOnce({}).mockResolvedValueOnce({ ...current, messages: [],
+  invoke.mockResolvedValueOnce({ status: 'ended' }).mockResolvedValueOnce({ ...current, messages: [],
     atomic_chat_state: { backend: 'api', phase: 'closed', active: null } });
   await useChatStore.getState().endMemuSession();
   expect(useChatStore.getState().currentConversation?.id).toBe(current.id);
@@ -153,7 +194,7 @@ it('keeps a newly bound legacy sitting visible after successful End', async () =
 it('does not infer stateless End navigation from an unavailable refresh', async () => {
   const current = { ...useChatStore.getState().currentConversation!, user_id: 'TestOwner', soul_id: 'TestSoul' };
   useChatStore.setState({ currentConversation: current });
-  invoke.mockResolvedValueOnce({}).mockRejectedValueOnce('History read unavailable');
+  invoke.mockResolvedValueOnce({ status: 'ended' }).mockRejectedValueOnce('History read unavailable');
   await useChatStore.getState().endMemuSession();
   expect(useChatStore.getState().currentConversation?.id).toBe(current.id);
   expect(useChatStore.getState().error).toBe('History read unavailable');

@@ -15,6 +15,7 @@ use atomic_core::chat::is_atomic_recap_prompt;
 use atomic_core::{
     AtomicChatBackend as Backend, AtomicChatPhase as Phase, AtomicChatRecapOutcome as RecapOutcome,
     AtomicChatRequest as ChatRequest, AtomicChatTurnStatus as TurnStatus,
+    AtomicChatDelivery as Delivery, AtomicChatTransition as Transition,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -162,6 +163,8 @@ struct AtomicSessionEndRequest {
     conversation_id: String,
     activity_recap: Option<String>,
     transcript: Vec<AtomicTranscriptRow>,
+    #[serde(flatten)]
+    delivery: Delivery,
 }
 
 #[derive(Clone, Serialize)]
@@ -174,6 +177,16 @@ struct AtomicTranscriptRow {
 #[derive(Deserialize, ToSchema)]
 pub struct EndMemuSessionBody {
     conversation_id: String,
+    #[serde(flatten)]
+    action: EndAction,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum EndAction {
+    Preview,
+    Confirm { preview_id: String, #[serde(flatten)] delivery: Delivery },
+    Cancel { preview_id: String },
 }
 
 fn atomic_recap_instruction(user_id: &str) -> String {
@@ -340,9 +353,9 @@ async fn change_phase(
     scope: &MemuScope,
     id: &str,
     backend: &Backend,
-    phase: Phase,
+    phase: impl Into<Transition>,
 ) -> Result<(), JsonError> {
-    db.0.set_chat_phase(id, &scope.user_id, &scope.soul_id, backend, &phase)
+    db.0.set_chat_phase(id, &scope.user_id, &scope.soul_id, backend, phase)
         .await
         .map_err(core_json_error)?;
     chat_changed(state, db, id);
@@ -607,6 +620,7 @@ async fn post_atomic_session_end(
     atomic_conversation_id: &str,
     recap: Option<String>,
     transcript: Vec<AtomicTranscriptRow>,
+    delivery: Delivery,
 ) -> Result<serde_json::Value, JsonError> {
     let request = memu_proxy::client_data()?
         .post(format!(
@@ -617,8 +631,9 @@ async fn post_atomic_session_end(
             user_id: config.user_id.clone(),
             soul_id: config.soul_id.clone(),
             conversation_id: format!("chat:atomic-{atomic_conversation_id}"),
-            activity_recap: recap,
-            transcript,
+            activity_recap: recap.filter(|_| delivery.send_summary),
+            transcript: if delivery.send_conversation { transcript } else { Vec::new() },
+            delivery,
         });
     memu_proxy::memu_json_data(request, "memU session_end")
         .await
@@ -1011,7 +1026,7 @@ fn schedule_close_out(
     atomic_core::executor::spawn(async move {
         let result = async {
             let work = lock_conversation(&db, &id, Some(&scope)).await?;
-            finish_memu_session(state, db, scope, &id, &bridge, &work).await
+            finish_memu_session(state, db, scope, &id, &bridge, &work, EndAction::Preview).await
         }
         .await;
         let _ = end_work_result(&id, result);
@@ -1144,7 +1159,7 @@ async fn chat_work_with_profile(
                 serde_json::json!({"error":LEGACY_CONTEXT_ERROR}),
             ));
         }
-        change_phase(&state, &db, &scope, &id, &backend, Phase::Closing).await?;
+        change_phase(&state, &db, &scope, &id, &backend, &Phase::Closing).await?;
         schedule_close_out(state, db, scope, id, bridge);
         return Err((
             StatusCode::CONFLICT,
@@ -1238,7 +1253,7 @@ async fn chat_work_with_profile(
         }
     };
     if tokens >= capacity - 20_000 {
-        change_phase(&state, &db, &scope, &id, &backend, Phase::Closing).await?;
+        change_phase(&state, &db, &scope, &id, &backend, &Phase::Closing).await?;
         schedule_close_out(state, db, scope, id, bridge);
     } else if backend == Backend::ClaudeCode && result.is_ok() {
         let saved = read_chat(&db, &id).await?;
@@ -1434,7 +1449,7 @@ pub async fn end_memu_session(
         };
         end_work_result(
             &conversation_id,
-            finish_memu_session(state, db, memu_session, &conversation_id, &bridge, &work).await,
+            finish_memu_session(state, db, memu_session, &conversation_id, &bridge, &work, body.into_inner().action).await,
         )
     });
     match result.await {
@@ -1451,6 +1466,7 @@ async fn finish_memu_session(
     conversation_id: &str,
     bridge: &ChatToolBridge,
     work: &ConversationWork,
+    action: EndAction,
 ) -> Result<serde_json::Value, JsonError> {
     let mut conv = read_chat(&db, conversation_id).await?;
     if conv
@@ -1467,6 +1483,18 @@ async fn finish_memu_session(
         return Ok(serde_json::json!({"ok":true,"status":"already_ended"}));
     }
     let recap = existing_recap(&conv);
+    let saved = conv.conversation.atomic_chat_state.as_ref();
+    if let EndAction::Confirm { preview_id: expected, .. } | EndAction::Cancel { preview_id: expected } = &action {
+        let Some(saved) = saved.filter(|s| s.review_pending && preview_id(&conv) == expected.as_str()) else {
+            return Err((StatusCode::CONFLICT, serde_json::json!({"error":"This preview is no longer current. Reload the sitting."})));
+        };
+        if let EndAction::Confirm { delivery, .. } = action {
+            change_phase(&state, &db, &memu_session, conversation_id, &saved.backend, Transition::Confirm(delivery)).await?;
+            return publish_session(&state, &db, &memu_session, conversation_id, bridge, work, &conv, delivery).await;
+        }
+        change_phase(&state, &db, &memu_session, conversation_id, &saved.backend, Transition::Cancel).await?;
+        return Ok(serde_json::json!({"status":"cancelled"}));
+    }
     // Completed pre-activation sittings retain their existing publication semantics.
     if conv.conversation.atomic_chat_state.is_none() && recap.is_some() {
         return post_atomic_session_end(
@@ -1474,6 +1502,7 @@ async fn finish_memu_session(
             conversation_id,
             recap,
             rows_for_saved_history(&conv),
+            Delivery::default(),
         )
         .await;
     }
@@ -1498,7 +1527,7 @@ async fn finish_memu_session(
     };
     // Recovery may have saved the recap or recovered an ordinary assistant row.
     conv = read_chat(&db, conversation_id).await?;
-    let mut recap = existing_recap(&conv);
+    let recap = existing_recap(&conv);
     let rows = rows_for_saved_history(&conv);
     let needs_recap = recap.is_none() && needs_activity_recap(&conv, &rows);
     if needs_recap {
@@ -1527,15 +1556,10 @@ async fn finish_memu_session(
             ));
         }
     }
-    change_phase(
-        &state,
-        &db,
-        &memu_session,
-        conversation_id,
-        &backend,
-        Phase::Closing,
-    )
-    .await?;
+    // Capacity exits already entered Closing without review. Never reopen a frozen choice on Retry.
+    if conv.conversation.atomic_chat_state.as_ref().is_none_or(|saved| saved.phase == Phase::Open) {
+        change_phase(&state, &db, &memu_session, conversation_id, &backend, Transition::Preview).await?;
+    }
     if needs_recap {
         // Recap delivery uses durable state, never an ordinary reply/stream bubble.
         match &profile {
@@ -1578,23 +1602,39 @@ async fn finish_memu_session(
                 }
             }
         }
-        conv = read_chat(&db, conversation_id).await?;
-        recap = existing_recap(&conv);
     }
-    let result = post_atomic_session_end(&memu_session, conversation_id, recap, rows).await;
+    conv = read_chat(&db, conversation_id).await?;
+    let saved = conv.conversation.atomic_chat_state.as_ref().expect("Closing binds the sitting");
+    if saved.review_pending {
+        return Ok(serde_json::json!({"status":"preview", "preview_id":preview_id(&conv), "summary":existing_recap(&conv)}));
+    }
+    publish_session(&state, &db, &memu_session, conversation_id, bridge, work, &conv, saved.delivery).await
+}
+
+fn preview_id(conv: &atomic_core::ConversationWithMessages) -> &str {
+    conv.messages.last().map_or(&conv.conversation.id, |row| &row.message.id)
+}
+
+async fn publish_session(
+    state: &AppState, db: &Db, memu_session: &MemuScope, conversation_id: &str,
+    bridge: &ChatToolBridge, work: &ConversationWork,
+    conv: &atomic_core::ConversationWithMessages, delivery: Delivery,
+) -> Result<serde_json::Value, JsonError> {
+    let backend = conv.conversation.atomic_chat_state.as_ref().expect("Closing binds the sitting").backend;
+    let result = post_atomic_session_end(memu_session, conversation_id, existing_recap(conv), rows_for_saved_history(conv), delivery).await;
     match result {
         Ok(result) => {
             change_phase(
-                &state,
-                &db,
-                &memu_session,
+                state,
+                db,
+                memu_session,
                 conversation_id,
                 &backend,
-                Phase::Closed,
+                &Phase::Closed,
             )
             .await?;
             if backend == Backend::ClaudeCode {
-                if let Err(error) = native::maintain(&state, &db, &memu_session, bridge, conversation_id,
+                if let Err(error) = native::maintain(state, db, memu_session, bridge, conversation_id,
                     atomic_core::AtomicChatMaintenanceKind::Purge, work).await {
                     tracing::warn!(conversation_id, error = ?error, "Session published and Closed; native storage cleanup remains");
                 }
@@ -1602,7 +1642,7 @@ async fn finish_memu_session(
             Ok(result)
         }
         Err(error) => {
-            chat_changed(&state, &db, conversation_id);
+            chat_changed(state, db, conversation_id);
             Err(error)
         }
     }

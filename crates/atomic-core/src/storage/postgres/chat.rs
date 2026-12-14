@@ -532,7 +532,7 @@ impl ChatStore for PostgresStorage {
         user_id: &str,
         soul_id: &str,
         backend: &AtomicChatBackend,
-        phase: &AtomicChatPhase,
+        phase: &AtomicChatTransition,
     ) -> StorageResult<()> {
         let mut tx = self
             .pool
@@ -547,7 +547,7 @@ impl ChatStore for PostgresStorage {
             backend,
             last.as_ref().map(|last| last.role.as_str()),
         )?;
-        let state = crate::chat::changed_chat_phase(state, phase)?;
+        let state = crate::chat::changed_chat_phase(state, *phase)?;
         write_chat_state(&mut tx, &self.db_id, conversation_id, Some(&state)).await?;
         tx.commit()
             .await

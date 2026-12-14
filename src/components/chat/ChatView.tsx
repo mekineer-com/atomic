@@ -17,18 +17,19 @@ export function shouldOpenChatSearch(chatSidebarOpen: boolean, entry?: TabEntry)
 }
 
 export function chatDisplayMessages(conversation: Conversation, messages: ChatMessageWithContext[]) {
-  const recap = conversation.atomic_chat_state?.recap;
+  const state = conversation.atomic_chat_state;
+  const recap = state?.recap;
   const replyId = recap?.outcome.status === 'complete' ? recap.outcome.reply_message_id : null;
-  let legacyRecap = false;
+  let afterRequest = false;
   return messages.flatMap(message => {
-    if (message.id === recap?.request_message_id
-      || (message.id !== conversation.atomic_chat_state?.active?.user_message_id && message.role === 'user'
+    if (message.id === recap?.request_message_id || state?.previous_recap_requests?.includes(message.id)
+      || (message.id !== state?.active?.user_message_id && message.role === 'user'
         && isAtomicRecapPrompt(message.content))) {
-      legacyRecap = true;
+      afterRequest = true;
       return [];
     }
-    const isRecap = message.id === replyId || (legacyRecap && message.role === 'assistant');
-    legacyRecap = false;
+    const isRecap = message.id === replyId || (afterRequest && message.role === 'assistant');
+    afterRequest = false;
     return [{ message, isRecap }];
   });
 }
@@ -65,7 +66,7 @@ export function ChatView() {
   });
 
   const [isSending, setIsSending] = useState(false);
-  const inputBlocked = isStreaming || isSending || chatMaintenancePending(lifecycle)
+  const inputBlocked = isStreaming || isSending || isEndingSession || chatMaintenancePending(lifecycle)
     || lifecycle?.maintenance?.status === 'blocked'
     || Boolean(lifecycle && (lifecycle.phase !== 'open' || lifecycle.active)) || Boolean(integrated && retryMessageId);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -178,7 +179,7 @@ export function ChatView() {
   return (
     <div className="h-full flex flex-col">
       {/* Header with back button and scope */}
-      <ChatHeader conversation={currentConversation} onBack={goBack} />
+      <ChatHeader key={currentConversation.id} conversation={currentConversation} onBack={goBack} />
 
       {/* Messages area */}
       <div
@@ -265,13 +266,17 @@ export function ChatView() {
           <div role="status" className="text-sm text-[var(--color-text-secondary)]">
             {lifecycle.recap?.outcome.status === 'failed' || lifecycle.recap?.outcome.status === 'uncertain'
               ? `${lifecycle.recap.outcome.error} Use Retry close-out to continue.`
-              : isEndingSession ? 'Preparing session recap...' : 'Close-out is unfinished. Use Retry close-out; any active work will finish first.'}
+              : isEndingSession ? 'Preparing session recap...'
+              : lifecycle.review_pending ? 'Use Retry close-out to review what to send.'
+              : 'Close-out is unfinished. Use Retry close-out; any active work will finish first.'}
             {streamingContent && <p className="mt-2 whitespace-pre-wrap">{streamingContent}</p>}
           </div>
         )}
 
         {lifecycle?.phase === 'closing' && lifecycle.recap?.outcome.status === 'complete' && !isEndingSession && (
-          <p className="text-sm text-[var(--color-text-secondary)]">Recap saved. Use Retry close-out to finish saving the session.</p>
+          <p className="text-sm text-[var(--color-text-secondary)]">{lifecycle.review_pending
+            ? 'Use Retry close-out to review what to send.'
+            : 'Recap saved. Use Retry close-out to finish saving the session.'}</p>
         )}
 
         {lifecycle?.phase === 'open' && lifecycle.active && !retryMessageId && !isStreaming && (
@@ -279,7 +284,7 @@ export function ChatView() {
         )}
 
         {integrated && retryMessageId && !isStreaming && (
-          <button disabled={isSending} className="text-sm text-[var(--color-accent)] disabled:opacity-50"
+          <button disabled={isSending || isEndingSession} className="text-sm text-[var(--color-accent)] disabled:opacity-50"
             onClick={() => retryMessage(retryMessageId)}>Retry reply</button>
         )}
 

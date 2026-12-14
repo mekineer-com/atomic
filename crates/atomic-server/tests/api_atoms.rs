@@ -1538,7 +1538,7 @@ async fn test_send_message_uses_memu_chat_profile() {
     let end_request = || actix_test::TestRequest::post().uri("/api/memu/session/end")
         .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
         .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-        .set_json(json!({"conversation_id":conversation_id})).to_request();
+        .set_json(json!({"action":"preview", "conversation_id":conversation_id})).to_request();
     *model.answer.lock().unwrap() = " \n".into();
     assert_eq!(actix_test::call_service(&app, end_request()).await.status(), 500);
     let blank = core.get_conversation(conversation_id).await.unwrap().unwrap();
@@ -1546,20 +1546,40 @@ async fn test_send_message_uses_memu_chat_profile() {
     assert!(matches!(blank.conversation.atomic_chat_state.unwrap().recap.unwrap().outcome,
         atomic_core::AtomicChatRecapOutcome::Failed { .. }));
     *model.answer.lock().unwrap() = "fake answer".into();
+    let preview: Value = actix_test::call_and_read_body_json(&app, end_request()).await;
+    assert_eq!(preview["summary"], "fake answer");
+    let decide = |action: &str, preview: &Value| actix_test::TestRequest::post().uri("/api/memu/session/end")
+        .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
+        .insert_header(("X-OpenAlma-Soul", "TestSoul"))
+        .set_json(json!({"conversation_id":conversation_id, "action":action, "preview_id":preview["preview_id"],
+                         "send_conversation":true, "send_summary":false})).to_request();
+    assert_eq!(actix_test::call_service(&app, decide("cancel", &preview)).await.status(), 200);
+    let open = core.get_conversation(conversation_id).await.unwrap().unwrap();
+    assert_eq!(open.conversation.atomic_chat_state.as_ref().unwrap().phase, atomic_core::AtomicChatPhase::Open);
+    assert_eq!(atomic_core::chat::dialogue_messages(&open, None).len(), 3);
+    assert_eq!(actix_test::call_service(&app, send_again()).await.status(), 200);
+    let next: Value = actix_test::call_and_read_body_json(&app, end_request()).await;
+    assert_ne!(next["preview_id"], preview["preview_id"]);
+    assert_eq!(actix_test::call_service(&app, decide("confirm", &preview)).await.status(), 409);
+    assert!(end.published.lock().unwrap().is_empty());
     end.fail_next.store(true, Ordering::SeqCst);
-    assert_eq!(actix_test::call_service(&app, end_request()).await.status(), 500);
+    assert_eq!(actix_test::call_service(&app, decide("confirm", &next)).await.status(), 500);
     let closing = core.get_conversation(conversation_id).await.unwrap().unwrap();
     assert_eq!(closing.conversation.atomic_chat_state.unwrap().phase, atomic_core::AtomicChatPhase::Closing);
-    assert_eq!(model.request_count.load(Ordering::SeqCst), 3);
+    assert_eq!(actix_test::call_service(&app, decide("cancel", &next)).await.status(), 409);
+    assert_eq!(model.request_count.load(Ordering::SeqCst), 5);
     assert_eq!(actix_test::call_service(&app, end_request()).await.status(), 200);
     assert_eq!(actix_test::call_service(&app, end_request()).await.status(), 200);
     let closed = core.get_conversation(conversation_id).await.unwrap().unwrap();
-    assert_eq!(closed.messages.len(), 5);
+    assert_eq!(closed.messages.len(), 9);
     assert_eq!(closed.conversation.atomic_chat_state.unwrap().phase, atomic_core::AtomicChatPhase::Closed);
-    assert_eq!(model.request_count.load(Ordering::SeqCst), 3, "publication Retry must reuse the saved recap");
+    assert_eq!(model.request_count.load(Ordering::SeqCst), 5, "publication Retry must reuse the saved recap");
     assert!(model.requests.lock().unwrap().last().unwrap().get("tools").is_none());
     assert_eq!(end.published.lock().unwrap().len(), 1);
-    assert_eq!(end.published.lock().unwrap()[0]["transcript"].as_array().unwrap().len(), 2);
+    assert_eq!(end.published.lock().unwrap()[0]["transcript"].as_array().unwrap().len(), 4);
+    assert_eq!(end.published.lock().unwrap()[0]["send_conversation"], true);
+    assert_eq!(end.published.lock().unwrap()[0]["send_summary"], false);
+    assert!(end.published.lock().unwrap()[0]["activity_recap"].is_null());
     assert!(end.published.lock().unwrap()[0]["transcript"][0]["content"].as_str().unwrap().contains("wording I want to discuss"));
     end.cli.store(true, Ordering::SeqCst);
     let get = actix_test::TestRequest::get().uri(&format!("/api/conversations/{conversation_id}"))
@@ -1591,7 +1611,7 @@ async fn test_finished_legacy_end_republishes_without_consulting_a_model_profile
     }
     let request = actix_test::TestRequest::post().uri("/api/memu/session/end")
         .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
-        .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"conversation_id":id})).to_request();
+        .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"action":"preview", "conversation_id":id})).to_request();
     assert_eq!(actix_test::call_service(&app, request).await.status(), 200);
     assert_eq!(model.request_count.load(Ordering::SeqCst), 0);
     assert_eq!(end.published.lock().unwrap()[0]["activity_recap"], "Older recap text");
@@ -1661,7 +1681,7 @@ async fn test_oversized_legacy_api_chat_refuses_send_and_end_without_closeout() 
     core.save_message(id, "assistant", "Older answer").await.unwrap();
     for (uri, body) in [
         (format!("/api/conversations/{id}/messages"), json!({"content":"New unsaved draft"})),
-        ("/api/memu/session/end".into(), json!({"conversation_id":id})),
+        ("/api/memu/session/end".into(), json!({"action":"preview", "conversation_id":id})),
     ] {
         let request = actix_test::TestRequest::post().uri(&uri)
             .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
@@ -1720,7 +1740,7 @@ async fn test_retry_reconciles_stranded_and_legacy_turns_without_replaying_unkno
             assert_eq!(tool.tool_output.as_ref().unwrap()["outcome_unknown"], true);
             let end = actix_test::TestRequest::post().uri("/api/memu/session/end")
                 .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
-                .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"conversation_id":id})).to_request();
+                .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"action":"preview", "conversation_id":id})).to_request();
             assert_eq!(actix_test::call_service(&app, end).await.status(), 200);
             assert_eq!(model.request_count.load(Ordering::SeqCst), before + usize::from(bound),
                 "managed tool activity needs a recap; legacy behavior stays unchanged");
@@ -1751,7 +1771,7 @@ async fn test_retry_does_not_return_a_recap_for_a_failed_ordinary_turn() {
     core.fail_chat_turn(id, &user.id, "Fictional ordinary failure", false, None).await.unwrap();
     let end = actix_test::TestRequest::post().uri("/api/memu/session/end")
         .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
-        .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"conversation_id":id})).to_request();
+        .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"action":"preview", "conversation_id":id})).to_request();
     assert_eq!(actix_test::call_service(&app, end).await.status(), 200);
     assert_eq!(model.request_count.load(Ordering::SeqCst), 1);
     let retry = actix_test::TestRequest::post().uri(&format!("/api/conversations/{id}/retry"))
@@ -1802,7 +1822,7 @@ async fn test_automatic_close_out_revalidates_profile_after_the_admitted_reply_f
     end.cli.store(false, Ordering::SeqCst);
     let end_request = actix_test::TestRequest::post().uri("/api/memu/session/end")
         .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
-        .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"conversation_id":id})).to_request();
+        .insert_header(("X-OpenAlma-Soul", "TestSoul")) .set_json(json!({"action":"preview", "conversation_id":id})).to_request();
     assert_eq!(actix_test::call_service(&app, end_request).await.status(), 200);
     assert_eq!(model.request_count.load(Ordering::SeqCst), 2);
     memu_handle.stop(true).await;
@@ -1843,7 +1863,7 @@ async fn test_memu_backed_chat_offers_memory_write_tools() {
         .insert_header(ctx.auth_header())
         .insert_header(("X-OpenAlma-User", "TestOwner"))
         .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-        .set_json(json!({"conversation_id": conversation_id}))
+        .set_json(json!({"action":"preview", "conversation_id": conversation_id}))
         .to_request();
     assert_eq!(actix_test::call_service(&app, req).await.status(), 200);
 
@@ -1899,7 +1919,7 @@ async fn test_integrated_chat_and_end_finish_after_waiting_handlers_are_dropped(
             .insert_header(ctx.auth_header())
             .insert_header(("X-OpenAlma-User", "TestOwner"))
             .insert_header(("X-OpenAlma-Soul", "TestSoul"))
-            .set_json(json!({"conversation_id": id}))
+            .set_json(json!({"action":"preview", "conversation_id": id}))
             .to_request();
         {
             let pending = actix_test::call_service(&app, req);
@@ -1915,23 +1935,29 @@ async fn test_integrated_chat_and_end_finish_after_waiting_handlers_are_dropped(
                 2,
                 "End must wait for the detached reply's lock"
             );
-            if !drop_end_while_waiting {
-                model.release.notify_one();
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    tokio::select! {
-                        _ = end.started.notified() => {},
-                        _ = &mut pending => panic!("End returned before publication finished"),
-                    }
-                })
-                .await
-                .unwrap();
-            }
-        } // Drop End either while queued or during publication.
-        if drop_end_while_waiting {
             model.release.notify_one();
-            tokio::time::timeout(Duration::from_secs(10), end.started.notified())
-                .await
-                .unwrap();
+            if !drop_end_while_waiting {
+                assert_eq!(pending.await.status(), 200);
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), atomic_core::executor::wait_idle()).await.unwrap();
+        let preview = core.get_conversation(id).await.unwrap().unwrap();
+        assert!(preview.conversation.atomic_chat_state.unwrap().review_pending);
+        assert!(end.published.lock().unwrap().is_empty());
+        let confirm = actix_test::TestRequest::post().uri("/api/memu/session/end")
+            .insert_header(ctx.auth_header()).insert_header(("X-OpenAlma-User", "TestOwner"))
+            .insert_header(("X-OpenAlma-Soul", "TestSoul"))
+            .set_json(json!({"conversation_id":id,"action":"confirm","preview_id":preview.messages.last().unwrap().message.id,
+                "send_conversation":true,"send_summary":true})).to_request();
+        {
+            let pending = actix_test::call_service(&app, confirm);
+            tokio::pin!(pending);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = end.started.notified() => {},
+                    _ = &mut pending => panic!("End returned before publication finished"),
+                }
+            }).await.unwrap();
         }
         end.release.notify_one();
         tokio::time::timeout(Duration::from_secs(10), atomic_core::executor::wait_idle())

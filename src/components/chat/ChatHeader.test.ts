@@ -2,11 +2,110 @@ import { expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChatHeader } from './ChatHeader';
+import { COMMAND_MAP } from '../../lib/transport/command-map';
 import { useChatStore, type ConversationWithTags } from '../../stores/chat';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('../../lib/transport', () => ({ getTransport: () => ({ invoke }) }));
 vi.mock('./ScopeEditor', () => ({ ScopeEditor: () => null }));
+
+function CurrentHeader() {
+  const conversation = useChatStore(s => s.currentConversation)!;
+  return createElement(ChatHeader, { conversation, onBack: () => {} });
+}
+
+it.each([[false, true], [true, false], [true, true], [false, false]])(
+  'reviews the saved summary before sending conversation=%s summary=%s', async (conversation, summary) => {
+    const previous = useChatStore.getState();
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const chat: ConversationWithTags = { id: 'test-chat', title: null, created_at: '', updated_at: '',
+      is_archived: false, tags: [], message_count: 2, last_message_preview: null,
+      user_id: 'TestOwner', soul_id: 'Paper Moon', atomic_chat_state: { backend: 'api', phase: 'open', active: null } };
+    useChatStore.setState({ currentConversation: { ...chat } });
+    const posts: unknown[] = [];
+    let preview = 0;
+    invoke.mockReset().mockImplementation(async (command, args) => {
+      if (command === 'get_memu_review_status') return { enabled: true };
+      if (command === 'get_conversation') return { ...chat, messages: [] };
+      const body = COMMAND_MAP[command].transformArgs!(args) as { action: string };
+      posts.push(body);
+      const pending = body.action === 'preview';
+      const cancelled = body.action === 'cancel';
+      chat.atomic_chat_state = { backend: 'api', active: null, review_pending: pending,
+        phase: pending ? 'closing' : cancelled ? 'open' : 'closed' };
+      return pending ? { status: 'preview', preview_id: String(++preview), summary: 'Saved summary ' + preview }
+        : { status: cancelled ? 'cancelled' : 'ended' };
+    });
+    const click = async (parent: Element, label: string) => act(async () => {
+      [...parent.querySelectorAll('button')].find(button => button.textContent === label)!.click();
+    });
+    const modal = () => document.querySelector('[data-modal]')!;
+    try {
+      await act(async () => root.render(createElement(CurrentHeader)));
+      await click(container, 'End Session');
+      expect(posts).toStrictEqual([{ conversation_id: chat.id, action: 'preview' }]);
+      expect(modal().textContent).toContain("Send to Paper Moon's working context and Memorize");
+      expect(modal().textContent).toContain('Saved summary 1');
+      await click(modal(), 'Cancel');
+      expect(posts[1]).toStrictEqual({ conversation_id: chat.id, action: 'cancel', preview_id: '1' });
+      expect(modal()).toBeNull();
+      expect(useChatStore.getState().currentConversation?.atomic_chat_state?.phase).toBe('open');
+      await click(container, 'End Session');
+      expect(modal().textContent).toContain('Saved summary 2');
+      expect(modal().textContent!.indexOf('Saved summary 2')).toBeLessThan(modal().textContent!.indexOf('Conversation'));
+      const boxes = [...modal().querySelectorAll<HTMLInputElement>('input[type=checkbox]')];
+      expect(boxes.map(box => box.checked)).toEqual([false, true]);
+      await act(async () => {
+        if (conversation) boxes[0].click();
+        if (!summary) boxes[1].click();
+      });
+      await click(modal(), 'End Session');
+      expect(posts.slice(2)).toStrictEqual([{ conversation_id: chat.id, action: 'preview' },
+        { conversation_id: chat.id, action: 'confirm', preview_id: '2',
+          send_conversation: conversation, send_summary: summary }]);
+      expect(modal()).toBeNull();
+      expect(useChatStore.getState().currentConversation?.atomic_chat_state?.phase).toBe('closed');
+    } finally {
+      await act(async () => root.unmount());
+      useChatStore.setState(previous);
+      vi.unstubAllGlobals();
+    }
+  });
+
+it('reopens review only on Retry and drops the preview when another tab cancels', async () => {
+  const previous = useChatStore.getState();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const chat: ConversationWithTags = { id: 'empty-chat', title: null, created_at: '', updated_at: '',
+    is_archived: false, tags: [], message_count: 0, last_message_preview: null, soul_id: 'Paper Moon',
+    atomic_chat_state: { backend: 'api', phase: 'closing', active: null, review_pending: true } };
+  useChatStore.setState({ currentConversation: chat });
+  invoke.mockReset().mockResolvedValueOnce({ enabled: true })
+    .mockResolvedValueOnce({ status: 'preview', preview_id: 'empty', summary: null })
+    .mockResolvedValueOnce({ ...chat, messages: [] });
+  try {
+    await act(async () => root.render(createElement(CurrentHeader)));
+    expect(document.querySelector('[data-modal]')).toBeNull();
+    await act(async () => {
+      [...container.querySelectorAll('button')].find(b => b.textContent === 'Retry close-out')!.click();
+    });
+    expect(invoke.mock.calls[1]).toEqual(['end_memu_session', { conversationId: chat.id, action: 'preview' }]);
+    const modal = document.querySelector('[data-modal]')!;
+    expect(modal.textContent).toContain('No summary');
+    expect(modal.querySelectorAll('input')[1].disabled).toBe(true);
+    await act(async () => useChatStore.setState({ currentConversation: { ...chat,
+      atomic_chat_state: { backend: 'api', phase: 'open', active: null } } }));
+    await act(async () => useChatStore.setState({ currentConversation: chat }));
+    expect(document.querySelector('[data-modal]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    useChatStore.setState(previous);
+    vi.unstubAllGlobals();
+  }
+});
 
 it.each([false, true])('keeps managed End available even when status fails (%s), and hides it when closed', async (offline) => {
   invoke.mockReset();

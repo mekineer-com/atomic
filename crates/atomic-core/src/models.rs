@@ -787,6 +787,33 @@ pub enum AtomicChatPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct AtomicChatDelivery {
+    pub send_conversation: bool,
+    pub send_summary: bool,
+}
+
+impl Default for AtomicChatDelivery {
+    fn default() -> Self {
+        Self { send_conversation: false, send_summary: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AtomicChatTransition {
+    Phase(AtomicChatPhase),
+    Preview,
+    Confirm(AtomicChatDelivery),
+    Cancel,
+}
+
+impl From<&AtomicChatPhase> for AtomicChatTransition {
+    fn from(phase: &AtomicChatPhase) -> Self {
+        Self::Phase(*phase)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum AtomicChatTurnStatus {
@@ -920,6 +947,12 @@ pub struct AtomicChatState {
     #[serde(default)]
     pub sitting_wide_citations: bool,
     pub phase: AtomicChatPhase,
+    #[serde(default)]
+    pub review_pending: bool,
+    #[serde(default)]
+    pub delivery: AtomicChatDelivery,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_recap_requests: Vec<String>,
     pub active: Option<AtomicChatTurn>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recap: Option<AtomicChatRecap>,

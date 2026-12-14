@@ -1613,11 +1613,9 @@ mod tests {
         let saved = core.get_conversation(id).await.unwrap().unwrap();
         assert_eq!(saved.conversation.atomic_chat_state.unwrap().phase, Phase::Closing);
         assert_eq!(body["activity_recap"], "Exact recap");
-        let transcript = body["transcript"].as_array().unwrap();
-        assert_eq!(transcript.len(), 2);
-        assert_eq!(transcript[0]["role"], "user");
-        assert_eq!(transcript[1]["role"], "assistant");
-        assert_eq!(transcript[1]["content"], "Exact terminal response");
+        assert_eq!(body["send_conversation"], false);
+        assert_eq!(body["send_summary"], true);
+        assert_eq!(body["transcript"], serde_json::json!([]));
         if mock.publication_calls.fetch_add(1, Ordering::Relaxed) == 0 {
             *mock.admission_error.lock().unwrap() = "Repair Atomic's session helper".into();
             return HttpResponse::ServiceUnavailable().json(serde_json::json!({"error":"Fictional publication failure"}));
@@ -2007,7 +2005,7 @@ mod tests {
                 assert!(mock.publications.lock().unwrap().is_empty());
                 assert!(!mock.admission_error.lock().unwrap().is_empty());
                 // Publication of the saved recap needs no helper or new model call.
-                finish_memu_session(state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id, &bridge, &work).await.unwrap();
+                finish_memu_session(state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id, &bridge, &work, EndAction::Preview).await.unwrap();
                 assert_eq!(*mock.attempt_id.lock().unwrap(), recap_attempt);
                 assert_eq!(mock.publication_calls.load(Ordering::Relaxed), 2);
                 let closed = read_chat(&db, id).await.unwrap();
@@ -2020,7 +2018,7 @@ mod tests {
                 assert_eq!(mock.publications.lock().unwrap().len(), 1);
                 let recap_attempt = mock.attempt_id.lock().unwrap().clone();
                 let ended = finish_memu_session(
-                    state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id, &bridge, &work,
+                    state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id, &bridge, &work, EndAction::Preview,
                 ).await.unwrap();
                 assert_eq!(ended["status"], "already_ended");
                 let recovered = read_chat(&db, id).await.unwrap();
@@ -2031,7 +2029,7 @@ mod tests {
                 assert_eq!(mock.purge_calls.load(Ordering::Relaxed), 1);
                 assert_eq!(mock.publications.lock().unwrap().len(), 1);
                 let reads = mock.status_reads.load(Ordering::Relaxed);
-                finish_memu_session(state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id, &bridge, &work).await.unwrap();
+                finish_memu_session(state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id, &bridge, &work, EndAction::Preview).await.unwrap();
                 assert_eq!(mock.status_reads.load(Ordering::Relaxed), reads);
                 drop(work);
                 let original_attempt = mock.attempt_id.lock().unwrap().clone();

@@ -645,7 +645,7 @@ pub trait ChatStore: Send + Sync {
         user_id: &str,
         soul_id: &str,
         backend: &AtomicChatBackend,
-        phase: &AtomicChatPhase,
+        phase: &AtomicChatTransition,
     ) -> StorageResult<()>;
 
     async fn set_chat_maintenance(

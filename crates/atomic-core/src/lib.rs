@@ -2734,10 +2734,10 @@ impl AtomicCore {
         user_id: &str,
         soul_id: &str,
         backend: &AtomicChatBackend,
-        phase: &AtomicChatPhase,
+        phase: impl Into<AtomicChatTransition>,
     ) -> Result<(), AtomicCoreError> {
         self.storage
-            .set_chat_phase_sync(conversation_id, user_id, soul_id, backend, phase)
+            .set_chat_phase_sync(conversation_id, user_id, soul_id, backend, &phase.into())
             .await
     }
 

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ChevronLeft, Info } from 'lucide-react';
 import { getTransport } from '../../lib/transport';
-import { ConversationWithTags, useChatStore } from '../../stores/chat';
+import { ConversationWithTags, type SessionPreview, useChatStore } from '../../stores/chat';
+import { Modal } from '../ui/Modal';
 import { ScopeEditor } from './ScopeEditor';
 
 interface ChatHeaderProps {
@@ -13,10 +14,35 @@ export function ChatHeader({ conversation, onBack }: ChatHeaderProps) {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [editedTitle, setEditedTitle] = useState(conversation.title || '');
   const [memuEnabled, setMemuEnabled] = useState(false);
+  const [preview, setPreview] = useState<SessionPreview>();
+  const [sendConversation, setSendConversation] = useState(false);
+  const [sendSummary, setSendSummary] = useState(true);
   const updateConversationTitle = useChatStore(s => s.updateConversationTitle);
   const endMemuSession = useChatStore(s => s.endMemuSession);
   const isStreaming = useChatStore(s => s.isStreaming);
   const isEndingSession = useChatStore(s => s.isEndingSession);
+  const reviewPending = conversation.atomic_chat_state?.review_pending;
+
+  // Another tab can confirm or cancel while this dialog is open.
+  useEffect(() => {
+    if (!reviewPending) setPreview(undefined);
+  }, [reviewPending]);
+
+  const reviewSession = async () => {
+    const result = await endMemuSession();
+    if (!result) return;
+    setSendConversation(false);
+    setSendSummary(result.summary !== null);
+    setPreview(result);
+  };
+
+  const finishReview = (confirm: boolean) => {
+    if (!preview) return;
+    setPreview(undefined);
+    void endMemuSession(confirm
+      ? { action: 'confirm', preview_id: preview.preview_id, send_conversation: sendConversation, send_summary: sendSummary }
+      : { action: 'cancel', preview_id: preview.preview_id });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -89,14 +115,35 @@ export function ChatHeader({ conversation, onBack }: ChatHeaderProps) {
         )}
         {(memuEnabled || conversation.atomic_chat_state) && conversation.atomic_chat_state?.phase !== 'closed' && (
           <button
-            onClick={endMemuSession}
-            disabled={isEndingSession || (isStreaming && !conversation.atomic_chat_state)}
+            onClick={reviewSession}
+            disabled={isEndingSession || !!preview || (isStreaming && !conversation.atomic_chat_state)}
             className="px-3 py-1.5 text-sm text-[var(--color-text-secondary)] border border-[var(--color-border)] rounded hover:text-[var(--color-text-primary)] hover:bg-[var(--color-bg-hover)] disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
-            {isEndingSession ? 'Ending...' : conversation.atomic_chat_state?.phase === 'closing' ? 'Retry close-out' : 'End Session'}
+            {isEndingSession ? 'Please wait...' : conversation.atomic_chat_state?.phase === 'closing' ? 'Retry close-out' : 'End Session'}
           </button>
         )}
       </div>
+
+      {preview && (
+        <Modal isOpen title="End Session" width="lg"
+          confirmLabel="End Session" onClose={() => finishReview(false)} onConfirm={() => finishReview(true)}>
+          <p className="mb-4 whitespace-pre-wrap break-words text-sm text-[var(--color-text-secondary)]">
+            {preview.summary ?? 'No summary is available for this session.'}
+          </p>
+          <fieldset className="space-y-2 text-sm">
+            <legend className="mb-2 font-medium">Send to {conversation.soul_id}'s working context and Memorize</legend>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" autoFocus checked={sendConversation} onChange={e => setSendConversation(e.target.checked)} />
+              Conversation
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={sendSummary} disabled={preview.summary === null}
+                onChange={e => setSendSummary(e.target.checked)} />
+              Summary
+            </label>
+          </fieldset>
+        </Modal>
+      )}
 
       {/* Scope editor row */}
       {(conversation.context_meter || conversation.atomic_chat_state) && (

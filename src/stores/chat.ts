@@ -29,6 +29,8 @@ export interface AtomicChatState {
   backend: 'api' | 'claude_code';
   sitting_wide_citations?: boolean;
   phase: 'open' | 'closing' | 'closed';
+  review_pending?: boolean;
+  previous_recap_requests?: string[];
   context_window_tokens?: number | null;
   maintenance?: { attempt_id: string; kind: 'ordinary' | 'final' | 'purge';
     status: 'pending' | 'running' | 'prepared' | 'complete' | 'failed' | 'blocked';
@@ -40,6 +42,12 @@ export interface AtomicChatState {
     | { status: 'complete'; reply_message_id: string }
   } | null;
 }
+
+export type SessionPreview = { status: 'preview'; preview_id: string; summary: string | null };
+type EndSessionRequest =
+  | { action: 'preview' }
+  | { action: 'cancel'; preview_id: string }
+  | { action: 'confirm'; preview_id: string; send_conversation: boolean; send_summary: boolean };
 
 export function isAtomicRecapPrompt(content: string): boolean {
   const text = content.trim();
@@ -56,7 +64,7 @@ export function chatRetryMessageId(conversation: Conversation, messages: ChatMes
   const user = active ? messages.find(message => message.id === active.user_message_id)
     : [...messages].reverse().find(message => message.role === 'user' || message.role === 'assistant');
   if (!active && (user?.role !== 'user' || user.id.startsWith('temp-')
-    || isAtomicRecapPrompt(user.content))) return null;
+    || state?.previous_recap_requests?.includes(user.id) || isAtomicRecapPrompt(user.content))) return null;
   if (user?.tool_calls.some(call => call.status === 'running'
     || (typeof call.tool_output === 'object' && call.tool_output !== null
       && 'outcome_unknown' in call.tool_output && call.tool_output.outcome_unknown === true))) return null;
@@ -227,7 +235,7 @@ interface ChatStore {
   refreshConversation: () => Promise<boolean>;
   retryMessage: (userMessageId: string) => Promise<void>;
   startNewSitting: () => Promise<void>;
-  endMemuSession: () => Promise<void>;
+  endMemuSession: (request?: EndSessionRequest) => Promise<SessionPreview | undefined>;
 
   // Actions - Streaming updates (called from event handlers)
   appendStreamContent: (delta: string) => void;
@@ -623,33 +631,32 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }
   },
 
-  endMemuSession: async () => {
-    const { currentConversation, fetchConversations } = get();
-    if (!currentConversation) return;
+  endMemuSession: async (request = { action: 'preview' }) => {
+    const { currentConversation, isEndingSession } = get();
+    if (!currentConversation || isEndingSession) return;
+    const navigation = navigationVersion;
+    const stillHere = () => navigation === navigationVersion && get().currentConversation?.id === currentConversation.id;
     const integrated = Boolean(currentConversation.atomic_chat_state || (currentConversation.user_id && currentConversation.soul_id));
     set({ isEndingSession: true, error: null });
     try {
-      await getTransport().invoke('end_memu_session', {
-        conversationId: currentConversation.id,
-      });
-      if (get().currentConversation?.id !== currentConversation.id
-        || (integrated && !await get().refreshConversation())) {
-        set({ isEndingSession: false });
-        return;
+      const result = await getTransport().invoke<SessionPreview | { status: 'ended' | 'already_ended' | 'cancelled' }>(
+        'end_memu_session', { conversationId: currentConversation.id, ...request });
+      if (!stillHere()) return;
+      const refreshed = integrated && await get().refreshConversation();
+      if (!stillHere()) return;
+      if (result.status === 'preview') {
+        if (refreshed && !get().currentConversation?.atomic_chat_state?.review_pending) return;
+        return result;
       }
-      if (currentConversation.atomic_chat_state
-        || (get().currentConversation?.id === currentConversation.id && get().currentConversation?.atomic_chat_state)) {
-        set({ isEndingSession: false });
-        return;
-      }
-      await fetchConversations(get().listFilterTagId ?? undefined);
-      set({ view: 'list', currentConversation: null, messages: [], isEndingSession: false });
-      useUIStore.getState().setChatSidebarConversationId(null);
+      if (result.status === 'cancelled' || (integrated && !refreshed)
+        || currentConversation.atomic_chat_state || get().currentConversation?.atomic_chat_state) return;
+      get().goBack();
     } catch (e) {
-      set({ error: String(e), isEndingSession: false });
-      if (get().currentConversation?.id === currentConversation.id && integrated) {
-        await get().refreshConversation();
-      }
+      if (!stillHere()) return;
+      set({ error: String(e) });
+      if (integrated) await get().refreshConversation();
+    } finally {
+      set({ isEndingSession: false });
     }
   },
 

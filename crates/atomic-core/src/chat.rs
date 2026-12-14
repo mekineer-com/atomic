@@ -5,7 +5,7 @@
 
 use crate::error::AtomicCoreError;
 use crate::models::{
-    AtomicChatBackend, AtomicChatPhase, AtomicChatRecap, AtomicChatRecapOutcome, AtomicChatRequest,
+    AtomicChatBackend, AtomicChatPhase, AtomicChatRecap, AtomicChatRecapOutcome, AtomicChatRequest, AtomicChatTransition,
     AtomicChatState, AtomicChatTurn, AtomicChatTurnStatus, AtomicChatNativeOutcome, ChatCitation, ChatMessage,
     ChatMessageWithContext, ChatToolCall, Conversation, ConversationWithMessages,
     ConversationWithTags, Tag,
@@ -416,6 +416,9 @@ pub(crate) fn bound_chat_state(
             backend: *backend,
             sitting_wide_citations: last_role.is_none(),
             phase: AtomicChatPhase::Open,
+            review_pending: false,
+            delivery: Default::default(),
+            previous_recap_requests: Vec::new(),
             active: None,
             recap: None,
             context_window_tokens: None,
@@ -610,24 +613,42 @@ fn apply_native_usage(
 
 pub(crate) fn changed_chat_phase(
     mut state: AtomicChatState,
-    phase: &AtomicChatPhase,
+    transition: impl Into<AtomicChatTransition>,
 ) -> Result<AtomicChatState, AtomicCoreError> {
-    if state.phase == *phase {
+    let transition = transition.into();
+    if matches!(transition, AtomicChatTransition::Phase(phase) if state.phase == phase) {
         return Ok(state);
     }
     if state.maintenance.as_ref().is_some_and(|maintenance| maintenance.unresolved()) {
         return Err(AtomicCoreError::Conflict("Reconcile native maintenance before changing the sitting phase".into()));
     }
-    match (state.phase, *phase) {
-        (AtomicChatPhase::Open, AtomicChatPhase::Closing) => {}
-        (AtomicChatPhase::Closing, AtomicChatPhase::Closed)
-            if !state
-                .active
-                .as_ref()
-                .is_some_and(|turn| turn.status == AtomicChatTurnStatus::Running)
-                && state.recap.as_ref().is_none_or(|recap| {
-                    matches!(recap.outcome, AtomicChatRecapOutcome::Complete { .. })
-                }) => {}
+    use AtomicChatTransition::{Cancel, Confirm, Phase, Preview};
+    let idle = !state.active.as_ref().is_some_and(|turn| turn.status == AtomicChatTurnStatus::Running)
+        && state.recap.as_ref().is_none_or(|recap| matches!(recap.outcome, AtomicChatRecapOutcome::Complete { .. }));
+    match (state.phase, transition) {
+        (AtomicChatPhase::Open, Preview | Phase(AtomicChatPhase::Closing)) => {
+            state.phase = AtomicChatPhase::Closing;
+            state.review_pending = matches!(transition, Preview);
+        }
+        (AtomicChatPhase::Closing, Confirm(delivery)) if idle && state.review_pending => {
+            state.review_pending = false;
+            state.delivery = delivery;
+        }
+        (AtomicChatPhase::Closing, Cancel) if idle && state.review_pending => {
+            state.review_pending = false;
+            state.phase = AtomicChatPhase::Open;
+            if let Some(recap) = state.recap.take() {
+                state.previous_recap_requests.push(recap.request_message_id);
+                // A completed recap supersedes the failed turn's native receipt.
+                // Never offer to replay that input or clear an uncertain outcome.
+                if state.active.as_ref().is_some_and(|turn| turn.status == AtomicChatTurnStatus::Failed) {
+                    state.active = None;
+                }
+            }
+        }
+        (AtomicChatPhase::Closing, Phase(AtomicChatPhase::Closed)) if idle && !state.review_pending => {
+            state.phase = AtomicChatPhase::Closed;
+        }
         _ => {
             return Err(AtomicCoreError::Conflict(
                 "Chat cannot close with running work or an unfinished recap, or reopen after close-out"
@@ -635,7 +656,6 @@ pub(crate) fn changed_chat_phase(
             ));
         }
     }
-    state.phase = *phase;
     Ok(state)
 }
 
@@ -672,6 +692,7 @@ pub fn dialogue_messages<'a>(
             let id = row.message.id.as_str();
             let control = extra_control_id == Some(id)
                 || recap.is_some_and(|recap| recap.request_message_id == id)
+                || state.is_some_and(|state| state.previous_recap_requests.contains(&row.message.id))
                 || (ordinary_id != Some(id)
                     && row.message.role == "user"
                     && is_atomic_recap_prompt(&row.message.content));
@@ -992,7 +1013,7 @@ pub fn set_chat_phase(
     user_id: &str,
     soul_id: &str,
     backend: &AtomicChatBackend,
-    phase: &AtomicChatPhase,
+    phase: impl Into<AtomicChatTransition>,
 ) -> Result<(), AtomicCoreError> {
     let tx = conn.unchecked_transaction()?;
     let current = owned_chat_state(&tx, conversation_id, user_id, soul_id)?;

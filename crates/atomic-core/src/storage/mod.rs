@@ -314,7 +314,7 @@ macro_rules! impl_reborrow_struct {
 }
 impl_reborrow_struct!(
     AtomicChatBackend,
-    AtomicChatPhase,
+    AtomicChatTransition,
     AtomicChatRequest,
     AtomicChatState,
     AtomicChatMaintenance,
@@ -588,7 +588,7 @@ dispatch! {
         => sqlite: admit_chat_turn_sync, pg_trait: ChatStore, pg_method: admit_chat_turn;
     fn fail_chat_turn_sync(&self, conversation_id: &str, user_message_id: &str, error: &str, uncertain: bool, native_outcome: Option<&AtomicChatNativeOutcome>) -> Result<(), AtomicCoreError>
         => sqlite: fail_chat_turn_sync, pg_trait: ChatStore, pg_method: fail_chat_turn;
-    fn set_chat_phase_sync(&self, conversation_id: &str, user_id: &str, soul_id: &str, backend: &AtomicChatBackend, phase: &AtomicChatPhase) -> Result<(), AtomicCoreError>
+    fn set_chat_phase_sync(&self, conversation_id: &str, user_id: &str, soul_id: &str, backend: &AtomicChatBackend, phase: &AtomicChatTransition) -> Result<(), AtomicCoreError>
         => sqlite: set_chat_phase_sync, pg_trait: ChatStore, pg_method: set_chat_phase;
     fn set_chat_maintenance_sync(&self, conversation_id: &str, user_id: &str, soul_id: &str, expected: &AtomicChatState, maintenance: &AtomicChatMaintenance, context_tokens: Option<usize>) -> Result<(), AtomicCoreError>
         => sqlite: set_chat_maintenance_sync, pg_trait: ChatStore, pg_method: set_chat_maintenance;

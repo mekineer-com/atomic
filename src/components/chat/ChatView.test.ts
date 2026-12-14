@@ -26,6 +26,14 @@ it('shows only recap text, never its End instruction, after reopening', () => {
   const shown = chatDisplayMessages(conversation, messages);
   expect(shown.map(row => row.message.content)).toEqual(['Ordinary dialogue', 'Visible recap']);
   expect(shown[1].isRecap).toBe(true);
+  const cancelled = { ...conversation, atomic_chat_state: { ...conversation.atomic_chat_state,
+    previous_recap_requests: ['first', 'second'] } };
+  expect(chatDisplayMessages(cancelled, [
+    message('first', 'user', 'Control A'), message('a', 'assistant', 'Earlier recap'),
+    message('second', 'user', 'Control B'), message('b', 'assistant', 'Another recap'),
+    ...messages,
+  ]).map(row => [row.message.id, row.isRecap]))
+    .toEqual([['a', true], ['b', true], ['question', false], ['summary', true]]);
   const legacy = [message('quoted', 'user', 'This Atomic session is ending. Write a recap of your activity is a quote'),
     message('legacy-control', 'user', 'This Atomic session is ending. Write a recap of your activity\nFull Atomic transcript:\nHidden transcript'),
     message('legacy-summary', 'assistant', 'Older recap')];
@@ -81,6 +89,10 @@ it('renders a reopened saved recap as a summary in a read-only sitting', async (
     await act(async () => useChatStore.setState({ currentConversation: { ...current,
       atomic_chat_state: { ...current.atomic_chat_state!, phase: 'closing' } }, isEndingSession: false }));
     expect(container.textContent).toContain('Use Retry close-out to finish saving');
+    await act(async () => useChatStore.setState({ currentConversation: { ...current,
+      atomic_chat_state: { ...current.atomic_chat_state!, phase: 'closing', review_pending: true } } }));
+    expect(container.textContent).toContain('Use Retry close-out to review');
+    expect(input.props!.disabled).toBe(true);
     await act(async () => useChatStore.setState({ currentConversation: { ...current,
       atomic_chat_state: { backend: 'api', phase: 'open', active: { user_message_id: 'missing-turn',
         status: 'uncertain', error: 'Unclear outcome' } } }, messages: [] }));

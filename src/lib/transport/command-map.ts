@@ -250,7 +250,7 @@ export const COMMAND_MAP: Record<string, CommandSpec> = {
     method: 'POST',
     path: '/api/memu/session/end',
     argsMode: 'body',
-    transformArgs: (a) => ({ conversation_id: a.conversationId }),
+    transformArgs: ({ conversationId, ...request }) => ({ conversation_id: conversationId, ...request }),
   },
 
   // ==================== Tags ====================

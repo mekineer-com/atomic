@@ -51,14 +51,14 @@ impl SqliteStorage {
         user_id: &str,
         soul_id: &str,
         backend: &AtomicChatBackend,
-        phase: &AtomicChatPhase,
+        phase: &AtomicChatTransition,
     ) -> StorageResult<()> {
         let conn = self
             .db
             .conn
             .lock()
             .map_err(|e| AtomicCoreError::Lock(e.to_string()))?;
-        crate::chat::set_chat_phase(&conn, conversation_id, user_id, soul_id, backend, phase)
+        crate::chat::set_chat_phase(&conn, conversation_id, user_id, soul_id, backend, *phase)
     }
     pub(crate) fn set_chat_maintenance_sync(
         &self, conversation_id: &str, user_id: &str, soul_id: &str,
@@ -322,7 +322,7 @@ impl ChatStore for SqliteStorage {
         user_id: &str,
         soul_id: &str,
         backend: &AtomicChatBackend,
-        phase: &AtomicChatPhase,
+        phase: &AtomicChatTransition,
     ) -> StorageResult<()> {
         let (storage, conversation_id, user_id, soul_id, backend, phase) = (
             self.clone(),
