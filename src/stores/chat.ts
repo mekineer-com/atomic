@@ -29,7 +29,7 @@ export interface AtomicChatState {
   backend: 'api' | 'claude_code';
   sitting_wide_citations?: boolean;
   phase: 'open' | 'closing' | 'closed';
-  review_pending?: boolean;
+  preview_id?: string;
   previous_recap_requests?: string[];
   context_window_tokens?: number | null;
   maintenance?: { attempt_id: string; kind: 'ordinary' | 'final' | 'purge';
@@ -55,10 +55,15 @@ export function isAtomicRecapPrompt(content: string): boolean {
     && text.split(/\r?\n/).includes('Full Atomic transcript:');
 }
 
+export function chatReadOnly(chat: ConversationWithTags): boolean {
+  return chat.atomic_chat_state?.phase === 'closed'
+    || Boolean(!chat.atomic_chat_state && chat.user_id && chat.soul_id && chat.message_count);
+}
+
 export function chatRetryMessageId(conversation: Conversation, messages: ChatMessageWithContext[]): string | null {
   const state = conversation.atomic_chat_state;
   if (chatMaintenancePending(state) || state?.maintenance?.status === 'blocked') return null;
-  if (state ? state.phase !== 'open' : !(conversation.user_id && conversation.soul_id)) return null;
+  if (state?.phase !== 'open') return null;
   const active = state?.active;
   if (active?.status === 'uncertain') return null;
   const user = active ? messages.find(message => message.id === active.user_message_id)
@@ -645,7 +650,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       const refreshed = integrated && await get().refreshConversation();
       if (!stillHere()) return;
       if (result.status === 'preview') {
-        if (refreshed && !get().currentConversation?.atomic_chat_state?.review_pending) return;
+        if (refreshed && get().currentConversation?.atomic_chat_state?.preview_id !== result.preview_id) return;
         return result;
       }
       if (result.status === 'cancelled' || (integrated && !refreshed)

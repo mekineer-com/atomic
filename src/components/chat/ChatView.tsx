@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { MessageSquare } from 'lucide-react';
-import { chatMaintenancePending, chatRetryMessageId, isAtomicRecapPrompt, useChatStore, type Conversation, type ChatMessageWithContext } from '../../stores/chat';
+import { chatMaintenancePending, chatReadOnly, chatRetryMessageId, isAtomicRecapPrompt, useChatStore, type Conversation, type ChatMessageWithContext } from '../../stores/chat';
 import { useUIStore, type TabEntry } from '../../stores/ui';
 import { useChatEvents } from '../../hooks/useChatEvents';
 import { useContentSearch } from '../../hooks';
@@ -266,15 +266,15 @@ export function ChatView() {
           <div role="status" className="text-sm text-[var(--color-text-secondary)]">
             {lifecycle.recap?.outcome.status === 'failed' || lifecycle.recap?.outcome.status === 'uncertain'
               ? `${lifecycle.recap.outcome.error} Use Retry close-out to continue.`
-              : isEndingSession ? 'Preparing session recap...'
-              : lifecycle.review_pending ? 'Use Retry close-out to review what to send.'
+              : isEndingSession || lifecycle.recap?.outcome.status === 'running' ? 'Preparing session recap...'
+              : lifecycle.preview_id ? 'Use Retry close-out to review what to send.'
               : 'Close-out is unfinished. Use Retry close-out; any active work will finish first.'}
             {streamingContent && <p className="mt-2 whitespace-pre-wrap">{streamingContent}</p>}
           </div>
         )}
 
         {lifecycle?.phase === 'closing' && lifecycle.recap?.outcome.status === 'complete' && !isEndingSession && (
-          <p className="text-sm text-[var(--color-text-secondary)]">{lifecycle.review_pending
+          <p className="text-sm text-[var(--color-text-secondary)]">{lifecycle.preview_id
             ? 'Use Retry close-out to review what to send.'
             : 'Recap saved. Use Retry close-out to finish saving the session.'}</p>
         )}
@@ -299,7 +299,7 @@ export function ChatView() {
       </div>
 
       {/* Input area */}
-      {lifecycle?.phase === 'closed' ? (
+      {chatReadOnly(currentConversation) ? (
         <div className="p-4 text-sm text-[var(--color-text-secondary)]">
           This sitting is closed and read-only.
           <button onClick={startNewSitting} disabled={isLoading} className="ml-3 text-[var(--color-accent)] disabled:opacity-50">Start new sitting</button>

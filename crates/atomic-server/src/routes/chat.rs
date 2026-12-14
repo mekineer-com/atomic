@@ -11,7 +11,6 @@ use crate::mcp::chat::ChatToolBridge;
 use crate::routes::memu_proxy::{self, memu_error_text, MemuScope};
 use crate::state::{AppState, ServerEvent};
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
-use atomic_core::chat::is_atomic_recap_prompt;
 use atomic_core::{
     AtomicChatBackend as Backend, AtomicChatPhase as Phase, AtomicChatRecapOutcome as RecapOutcome,
     AtomicChatRequest as ChatRequest, AtomicChatTurnStatus as TurnStatus,
@@ -35,7 +34,6 @@ impl ConversationWork {
     pub(crate) fn conversation_id(&self) -> &str { &self.key.1 }
     fn matches(&self, db: &Db, id: &str) -> bool { self.key.0 == db.1 && self.key.1 == id }
 }
-const LEGACY_CONTEXT_ERROR: &str = "This chat exceeds the context limit and cannot be closed out. Your saved history is unchanged. Start a new sitting, or contact help@openalma.org for assistance.";
 static CONVERSATION_WORK: LazyLock<
     tokio::sync::Mutex<HashMap<ConversationKey, Arc<tokio::sync::Mutex<()>>>>,
 > = LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -464,6 +462,18 @@ fn conversation_matches(conv: &atomic_core::ConversationWithMessages, scope: &Me
         && conv.conversation.soul_id.as_deref() == Some(scope.soul_id.as_str())
 }
 
+fn legacy_history(conv: &atomic_core::ConversationWithMessages) -> bool {
+    conv.conversation.atomic_chat_state.is_none()
+        && conv.messages.iter().any(|row| matches!(row.message.role.as_str(), "user" | "assistant"))
+}
+
+fn require_current_sitting(conv: &atomic_core::ConversationWithMessages) -> Result<(), JsonError> {
+    if legacy_history(conv) {
+        return Err((StatusCode::CONFLICT, serde_json::json!({"error":"This older chat is read-only. Start a new sitting."})));
+    }
+    Ok(())
+}
+
 async fn request_scope(
     state: &web::Data<AppState>,
     request: &HttpRequest,
@@ -547,11 +557,9 @@ fn needs_activity_recap(
             .atomic_chat_state
             .as_ref()
             .is_some_and(|saved| {
-                (saved.backend == Backend::ClaudeCode
-                    && saved
-                        .active
-                        .as_ref()
-                        .is_some_and(|turn| turn.native_input_recorded != Some(false)))
+                (saved.backend == Backend::Api && rows.iter().any(|row| row.role == "user"))
+                    || (saved.backend == Backend::ClaudeCode
+                        && saved.active.as_ref().is_some_and(|turn| turn.native_input_recorded != Some(false)))
                     || conv.messages.iter().any(|row| !row.tool_calls.is_empty())
             })
 }
@@ -579,40 +587,10 @@ async fn api_context_tokens(
 }
 
 fn existing_recap(conv: &atomic_core::ConversationWithMessages) -> Option<String> {
-    if let Some(saved) = conv.conversation.atomic_chat_state.as_ref() {
-        return match saved.recap.as_ref().map(|recap| &recap.outcome) {
-            Some(RecapOutcome::Complete { reply_message_id }) => conv
-                .messages
-                .iter()
-                .find(|row| row.message.id == *reply_message_id)
-                .map(|row| row.message.content.clone()),
-            _ => None,
-        };
-    }
-    let messages = &conv.messages;
-    for (idx, message) in messages.iter().enumerate().rev() {
-        if message.message.role == "user"
-            && is_atomic_recap_prompt(&message.message.content)
-        {
-            let assistant_idx = messages
-                .iter()
-                .enumerate()
-                .skip(idx + 1)
-                .find(|(_, m)| {
-                    m.message.role == "assistant" && !m.message.content.trim().is_empty()
-                })
-                .map(|(assistant_idx, m)| (assistant_idx, m.message.content.trim().to_string()));
-            if let Some((assistant_idx, recap)) = assistant_idx {
-                let later_chat = messages
-                    .iter()
-                    .skip(assistant_idx + 1)
-                    .any(|m| matches!(m.message.role.as_str(), "user" | "assistant"));
-                return (!later_chat).then_some(recap);
-            }
-            return None;
-        }
-    }
-    None
+    let recap = conv.conversation.atomic_chat_state.as_ref()?.recap.as_ref()?;
+    let RecapOutcome::Complete { reply_message_id } = &recap.outcome else { return None; };
+    conv.messages.iter().find(|row| row.message.id == *reply_message_id)
+        .map(|row| row.message.content.clone())
 }
 
 async fn post_atomic_session_end(
@@ -794,6 +772,9 @@ pub async fn get_conversation(
                 .as_ref()
                 .map_or(true, |scope| conversation_matches(&conv, scope)) =>
         {
+            if scope.is_some() && legacy_history(&conv) {
+                return HttpResponse::Ok().json(hide_system_messages(conv));
+            }
             let mut recovery_error = None;
             if let Some(scope) = scope.as_ref().filter(|_| {
                 conv.conversation
@@ -1042,7 +1023,9 @@ async fn chat_work(
     bridge: web::Data<ChatToolBridge>,
 ) -> Result<atomic_core::ChatMessageWithContext, JsonError> {
     let work = lock_conversation(&db, &id, Some(&scope)).await?;
-    if let Some(reply) = saved_retry_reply(&read_chat(&db, &id).await?, &request) {
+    let conv = read_chat(&db, &id).await?;
+    require_current_sitting(&conv)?;
+    if let Some(reply) = saved_retry_reply(&conv, &request) {
         return Ok(reply);
     }
     let profile = fetch_atomic_chat_profile(&scope).await?;
@@ -1151,12 +1134,6 @@ async fn chat_work_with_profile(
             return Err((
                 StatusCode::CONFLICT,
                 serde_json::json!({"error":"This message is too long even for a fresh sitting with this model. Shorten it or choose a larger usable context window; the sitting stays open."}),
-            ));
-        }
-        if conv.conversation.atomic_chat_state.is_none() {
-            return Err((
-                StatusCode::CONFLICT,
-                serde_json::json!({"error":LEGACY_CONTEXT_ERROR}),
             ));
         }
         change_phase(&state, &db, &scope, &id, &backend, &Phase::Closing).await?;
@@ -1280,11 +1257,7 @@ fn saved_retry_reply(
         .enumerate()
         .rev()
         .find(|(_, row)| row.message.role == "user")
-        .filter(|(_, row)| {
-            row.message.id == *user_message_id
-                && !(conv.conversation.atomic_chat_state.is_none()
-                    && is_atomic_recap_prompt(&row.message.content))
-        })?;
+        .filter(|(_, row)| row.message.id == *user_message_id)?;
     dialogue
         .iter()
         .skip(index + 1)
@@ -1469,6 +1442,7 @@ async fn finish_memu_session(
     action: EndAction,
 ) -> Result<serde_json::Value, JsonError> {
     let mut conv = read_chat(&db, conversation_id).await?;
+    require_current_sitting(&conv)?;
     if conv
         .conversation
         .atomic_chat_state
@@ -1482,29 +1456,24 @@ async fn finish_memu_session(
         }
         return Ok(serde_json::json!({"ok":true,"status":"already_ended"}));
     }
-    let recap = existing_recap(&conv);
     let saved = conv.conversation.atomic_chat_state.as_ref();
     if let EndAction::Confirm { preview_id: expected, .. } | EndAction::Cancel { preview_id: expected } = &action {
-        let Some(saved) = saved.filter(|s| s.review_pending && preview_id(&conv) == expected.as_str()) else {
+        let Some(saved) = saved.filter(|s| s.preview_id.as_ref() == Some(expected)) else {
             return Err((StatusCode::CONFLICT, serde_json::json!({"error":"This preview is no longer current. Reload the sitting."})));
         };
         if let EndAction::Confirm { delivery, .. } = action {
+            if saved.recap.is_none() && needs_activity_recap(&conv, &rows_for_saved_history(&conv)) {
+                return Err((StatusCode::CONFLICT, serde_json::json!({"error":"Retry close-out to prepare the summary."})));
+            }
             change_phase(&state, &db, &memu_session, conversation_id, &saved.backend, Transition::Confirm(delivery)).await?;
             return publish_session(&state, &db, &memu_session, conversation_id, bridge, work, &conv, delivery).await;
         }
+        if saved.backend == Backend::ClaudeCode && saved.recap.as_ref()
+            .is_some_and(|recap| matches!(recap.outcome, RecapOutcome::Failed { .. })) {
+            native::reconcile(&state, &db, &memu_session, bridge, conversation_id, work).await?;
+        }
         change_phase(&state, &db, &memu_session, conversation_id, &saved.backend, Transition::Cancel).await?;
         return Ok(serde_json::json!({"status":"cancelled"}));
-    }
-    // Completed pre-activation sittings retain their existing publication semantics.
-    if conv.conversation.atomic_chat_state.is_none() && recap.is_some() {
-        return post_atomic_session_end(
-            &memu_session,
-            conversation_id,
-            recap,
-            rows_for_saved_history(&conv),
-            Delivery::default(),
-        )
-        .await;
     }
     let profile = fetch_atomic_chat_profile(&memu_session).await?;
     let instruction = atomic_recap_instruction(&memu_session.user_id);
@@ -1550,9 +1519,7 @@ async fn finish_memu_session(
         }) {
             return Err((
                 StatusCode::CONFLICT,
-                serde_json::json!({"error":if conv.conversation.atomic_chat_state.is_none() {
-                    LEGACY_CONTEXT_ERROR
-                } else { "The recap needs a model/provider with a larger usable context window. Increase llm.context_window_tokens with a compatible model; saved history is unchanged." }}),
+                serde_json::json!({"error":"The recap needs a model/provider with a larger usable context window. Increase llm.context_window_tokens with a compatible model; saved history is unchanged."}),
             ));
         }
     }
@@ -1605,14 +1572,10 @@ async fn finish_memu_session(
     }
     conv = read_chat(&db, conversation_id).await?;
     let saved = conv.conversation.atomic_chat_state.as_ref().expect("Closing binds the sitting");
-    if saved.review_pending {
-        return Ok(serde_json::json!({"status":"preview", "preview_id":preview_id(&conv), "summary":existing_recap(&conv)}));
+    if let Some(preview_id) = &saved.preview_id {
+        return Ok(serde_json::json!({"status":"preview", "preview_id":preview_id, "summary":existing_recap(&conv)}));
     }
     publish_session(&state, &db, &memu_session, conversation_id, bridge, work, &conv, saved.delivery).await
-}
-
-fn preview_id(conv: &atomic_core::ConversationWithMessages) -> &str {
-    conv.messages.last().map_or(&conv.conversation.id, |row| &row.message.id)
 }
 
 async fn publish_session(

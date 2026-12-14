@@ -14,6 +14,34 @@ function CurrentHeader() {
   return createElement(ChatHeader, { conversation, onBack: () => {} });
 }
 
+it('can abandon a failed manual summary but not a frozen close-out', async () => {
+  const previous = useChatStore.getState();
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const chat: ConversationWithTags = { id: 'failed-summary', title: null, created_at: '', updated_at: '',
+    is_archived: false, tags: [], message_count: 3, last_message_preview: null, soul_id: 'TestSoul',
+    atomic_chat_state: { backend: 'api', phase: 'closing', active: null, preview_id: 'p',
+      recap: { request_message_id: 'control', outcome: { status: 'failed', error: 'Offline' } } } };
+  const end = vi.fn();
+  useChatStore.setState({ currentConversation: chat, endMemuSession: end });
+  invoke.mockReset().mockResolvedValue({ enabled: true });
+  try {
+    await act(async () => root.render(createElement(CurrentHeader)));
+    const cancel = () => [...container.querySelectorAll('button')].find(b => b.textContent === 'Cancel');
+    expect(cancel()).toBeDefined();
+    await act(async () => cancel()!.click());
+    expect(end).toHaveBeenCalledWith({ action: 'cancel', preview_id: 'p' });
+    await act(async () => useChatStore.setState({ currentConversation: { ...chat,
+      atomic_chat_state: { ...chat.atomic_chat_state!, preview_id: undefined } } }));
+    expect(cancel()).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    useChatStore.setState(previous);
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each([[false, true], [true, false], [true, true], [false, false]])(
   'reviews the saved summary before sending conversation=%s summary=%s', async (conversation, summary) => {
     const previous = useChatStore.getState();
@@ -33,7 +61,7 @@ it.each([[false, true], [true, false], [true, true], [false, false]])(
       posts.push(body);
       const pending = body.action === 'preview';
       const cancelled = body.action === 'cancel';
-      chat.atomic_chat_state = { backend: 'api', active: null, review_pending: pending,
+      chat.atomic_chat_state = { backend: 'api', active: null, preview_id: pending ? String(preview + 1) : undefined,
         phase: pending ? 'closing' : cancelled ? 'open' : 'closed' };
       return pending ? { status: 'preview', preview_id: String(++preview), summary: 'Saved summary ' + preview }
         : { status: cancelled ? 'cancelled' : 'ended' };
@@ -81,7 +109,7 @@ it('reopens review only on Retry and drops the preview when another tab cancels'
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const chat: ConversationWithTags = { id: 'empty-chat', title: null, created_at: '', updated_at: '',
     is_archived: false, tags: [], message_count: 0, last_message_preview: null, soul_id: 'Paper Moon',
-    atomic_chat_state: { backend: 'api', phase: 'closing', active: null, review_pending: true } };
+    atomic_chat_state: { backend: 'api', phase: 'closing', active: null, preview_id: "empty" } };
   useChatStore.setState({ currentConversation: chat });
   invoke.mockReset().mockResolvedValueOnce({ enabled: true })
     .mockResolvedValueOnce({ status: 'preview', preview_id: 'empty', summary: null })

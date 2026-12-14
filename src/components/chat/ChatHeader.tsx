@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronLeft, Info } from 'lucide-react';
 import { getTransport } from '../../lib/transport';
-import { ConversationWithTags, type SessionPreview, useChatStore } from '../../stores/chat';
+import { chatReadOnly, ConversationWithTags, type SessionPreview, useChatStore } from '../../stores/chat';
 import { Modal } from '../ui/Modal';
 import { ScopeEditor } from './ScopeEditor';
 
@@ -21,12 +21,13 @@ export function ChatHeader({ conversation, onBack }: ChatHeaderProps) {
   const endMemuSession = useChatStore(s => s.endMemuSession);
   const isStreaming = useChatStore(s => s.isStreaming);
   const isEndingSession = useChatStore(s => s.isEndingSession);
-  const reviewPending = conversation.atomic_chat_state?.review_pending;
+  const previewId = conversation.atomic_chat_state?.preview_id;
+  const recapStatus = conversation.atomic_chat_state?.recap?.outcome.status;
 
   // Another tab can confirm or cancel while this dialog is open.
   useEffect(() => {
-    if (!reviewPending) setPreview(undefined);
-  }, [reviewPending]);
+    setPreview(current => current?.preview_id === previewId ? current : undefined);
+  }, [previewId]);
 
   const reviewSession = async () => {
     const result = await endMemuSession();
@@ -113,7 +114,11 @@ export function ChatHeader({ conversation, onBack }: ChatHeaderProps) {
             {conversation.title || 'New Conversation'}
           </h2>
         )}
-        {(memuEnabled || conversation.atomic_chat_state) && conversation.atomic_chat_state?.phase !== 'closed' && (
+        {previewId && !preview && !isEndingSession && (!recapStatus || recapStatus === 'failed') && (
+          <button className="text-sm text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]"
+            onClick={() => endMemuSession({ action: 'cancel', preview_id: previewId })}>Cancel</button>
+        )}
+        {(memuEnabled || conversation.atomic_chat_state) && !chatReadOnly(conversation) && (
           <button
             onClick={reviewSession}
             disabled={isEndingSession || !!preview || (isStreaming && !conversation.atomic_chat_state)}

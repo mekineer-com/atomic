@@ -947,8 +947,8 @@ pub struct AtomicChatState {
     #[serde(default)]
     pub sitting_wide_citations: bool,
     pub phase: AtomicChatPhase,
-    #[serde(default)]
-    pub review_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
     #[serde(default)]
     pub delivery: AtomicChatDelivery,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

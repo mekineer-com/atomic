@@ -207,8 +207,12 @@ pub(super) async fn prepare_input(
                 .map(|row| row.message.id.as_str())
         })
         .unwrap_or("");
-    let observed = status(scope, id, previous_turn)
-        .await
+    // An abandoned tool-free preview might have failed before MCP admitted it.
+    let observed = if saved.previous_recap_requests.last().is_some_and(|id| id == previous_turn) {
+        fetch_status(scope, id, None).await
+    } else {
+        status(scope, id, previous_turn).await
+    }
         .map_err(|error| (StatusCode::BAD_GATEWAY, serde_json::json!({"error":error})))?;
     let recorded = saved
         .active
@@ -316,7 +320,8 @@ fn input_plan(
         return Err(refused("This sitting's native initialization is unconfirmed. Keep its history; do not create a replacement session."));
     }
     let retry = matches!(request, ChatRequest::Retry { .. });
-    if matches!(request, ChatRequest::New { .. }) && receipt.status != "complete" {
+    if matches!(request, ChatRequest::New { .. }) && receipt.status != "complete"
+        && !(receipt.purpose == "recap" && receipt.status == "failed") {
         return Err(refused("The previous native turn is unfinished. Retry known failed work or close out from saved history."));
     }
     if retry
@@ -485,6 +490,13 @@ pub(super) async fn reconcile(
             matches!(recap.outcome, RecapOutcome::Failed { .. }),
         )
     } else if let Some(active) = &saved.active {
+        // A later recap replaced this receipt. Keep the original uncertainty and newer usage.
+        if active.status == TurnStatus::Uncertain && saved.previous_recap_requests.last().is_some_and(|request| {
+            conv.messages.iter().rev().find(|row| row.message.role == "user")
+                .is_some_and(|row| row.message.id == *request)
+        }) {
+            return Ok(());
+        }
         (
             &active.user_message_id,
             active.native_attempt_id.as_deref(),
@@ -1369,6 +1381,13 @@ mod tests {
         };
         let closeout = input_plan(&evidence("unknown", true, false), &recap, None).unwrap();
         assert_eq!(closeout, (Operation::Continue, false));
+        let next = ChatRequest::New { content: "New question".into(), page_context: None, canvas_context: None };
+        let mut failed = evidence("recorded", true, true);
+        assert!(input_plan(&failed, &next, None).is_err());
+        failed.turn.as_mut().unwrap().purpose = "recap".into();
+        assert_eq!(input_plan(&failed, &next, None).unwrap(), (Operation::Continue, false));
+        failed.writer_idle = Some(false);
+        assert!(input_plan(&failed, &next, None).is_err());
         for idle in [None, Some(false)] {
             let mut running = evidence("recorded", true, true);
             running.writer_idle = idle;
@@ -1730,6 +1749,7 @@ mod tests {
         for mode in [
             "success",
             "route",
+            "manual",
             "failed",
             "uncertain",
             "recover",
@@ -1751,6 +1771,8 @@ mod tests {
             "missing_receipt",
             "missing_unbound",
         ] {
+            let manual = mode == "manual";
+            let mode = if manual { "route" } else { mode };
             let dir = tempfile::TempDir::new().unwrap();
             let manager = Arc::new(atomic_core::DatabaseManager::new(dir.path()).unwrap());
             let core = manager.active_core().await.unwrap();
@@ -1979,24 +2001,41 @@ mod tests {
                 assert_eq!(mock.status_reads.load(Ordering::Relaxed), reads);
                 drop(work);
 
-                // Crossing the reserve boundary closes admission without saving the draft
-                // or starting another ordinary cleanup/model turn.
-                mock.context_tokens.store(108000, Ordering::Relaxed);
-                let work = lock_conversation(&db, id, Some(&scope)).await.unwrap();
-                let error = chat_work_with_profile(
-                    state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id.clone(),
-                    ChatRequest::New { content: "unsent next draft".into(), page_context: None, canvas_context: None },
-                    web::Data::new(bridge.clone()),
-                    AtomicChatProfileResponse::ClaudeCode { cli: profile.clone() }, work,
-                ).await.unwrap_err();
-                assert!(error.1["error"].as_str().unwrap().contains("sitting is closing"));
-                let closing = read_chat(&db, id).await.unwrap();
-                assert_eq!(closing.conversation.atomic_chat_state.as_ref().unwrap().phase, Phase::Closing);
-                assert!(closing.messages.iter().all(|row| row.message.content != "unsent next draft"));
-                assert_eq!(rows_for_saved_history(&closing).len(), rows_for_saved_history(&saved).len());
-                assert_eq!(mock.reply_calls.load(Ordering::Relaxed), 1);
+                if manual {
+                    let work = lock_conversation(&db, id, Some(&scope)).await.unwrap();
+                    let end = |action| finish_memu_session(state.clone(), Db(db.0.clone(), db.1.clone()),
+                        scope.clone(), id, &bridge, &work, action);
+                    let first = end(EndAction::Preview).await.unwrap();
+                    assert_eq!(first["summary"], "Exact recap");
+                    end(EndAction::Cancel { preview_id: first["preview_id"].as_str().unwrap().into() }).await.unwrap();
+                    assert_eq!(read_chat(&db, id).await.unwrap().conversation.atomic_chat_state.unwrap().phase, Phase::Open);
+                    assert_eq!(mock.purge_calls.load(Ordering::Relaxed), 0);
+                    let second = end(EndAction::Preview).await.unwrap();
+                    assert_ne!(first["preview_id"], second["preview_id"]);
+                    assert_eq!(mock.publication_calls.load(Ordering::Relaxed), 0);
+                    // The mock loses the first acknowledgment, as it does for automatic close-out.
+                    end(EndAction::Confirm { preview_id: second["preview_id"].as_str().unwrap().into(),
+                        delivery: Delivery::default() }).await.unwrap_err();
+                } else {
+                    // Crossing the reserve boundary closes admission without saving the draft
+                    // or starting another ordinary cleanup/model turn.
+                    mock.context_tokens.store(108000, Ordering::Relaxed);
+                    let work = lock_conversation(&db, id, Some(&scope)).await.unwrap();
+                    let error = chat_work_with_profile(
+                        state.clone(), Db(db.0.clone(), db.1.clone()), scope.clone(), id.clone(),
+                        ChatRequest::New { content: "unsent next draft".into(), page_context: None, canvas_context: None },
+                        web::Data::new(bridge.clone()),
+                        AtomicChatProfileResponse::ClaudeCode { cli: profile.clone() }, work,
+                    ).await.unwrap_err();
+                    assert!(error.1["error"].as_str().unwrap().contains("sitting is closing"));
+                    let closing = read_chat(&db, id).await.unwrap();
+                    assert_eq!(closing.conversation.atomic_chat_state.as_ref().unwrap().phase, Phase::Closing);
+                    assert!(closing.messages.iter().all(|row| row.message.content != "unsent next draft"));
+                    assert_eq!(rows_for_saved_history(&closing).len(), rows_for_saved_history(&saved).len());
+                    assert_eq!(mock.reply_calls.load(Ordering::Relaxed), 1);
 
-                tokio::time::timeout(Duration::from_secs(10), atomic_core::executor::wait_idle()).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), atomic_core::executor::wait_idle()).await.unwrap();
+                }
                 let work = lock_conversation(&db, id, Some(&scope)).await.unwrap();
                 let unpublished = read_chat(&db, id).await.unwrap();
                 assert_eq!(unpublished.conversation.atomic_chat_state.as_ref().unwrap().phase, Phase::Closing);

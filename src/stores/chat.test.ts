@@ -94,15 +94,15 @@ it('offers running/failed recovery but not Retry for unknown tool effects', () =
     active: { ...current.atomic_chat_state.active, status: 'uncertain' } } }, [])).toBeNull();
 });
 
-it('recognizes legacy unanswered input without offering standalone or recap Retry', () => {
+it('keeps unbound history read-only without offering standalone or recap Retry', () => {
   const conversation = { ...useChatStore.getState().currentConversation!, user_id: 'TestOwner', soul_id: 'TestSoul' };
   const user: ChatMessageWithContext = { id: 'legacy-user', conversation_id: conversation.id, role: 'user',
     content: 'Unanswered question', created_at: '', message_index: 0, tool_calls: [], citations: [] };
-  expect(chatRetryMessageId(conversation, [user])).toBe(user.id);
+  expect(chatRetryMessageId(conversation, [user])).toBeNull();
   expect(chatRetryMessageId({ ...conversation, user_id: null, soul_id: null }, [user])).toBeNull();
   expect(chatRetryMessageId(conversation, [user, { ...user, id: 'answer', role: 'assistant' }])).toBeNull();
   expect(chatRetryMessageId(conversation, [{ ...user,
-    content: 'This Atomic session is ending. Write a recap of your activity is a quote' }])).toBe(user.id);
+    content: 'This Atomic session is ending. Write a recap of your activity is a quote' }])).toBeNull();
   for (const newline of ['\n', '\r\n']) {
     expect(chatRetryMessageId(conversation, [{ ...user,
       content: `This Atomic session is ending. Write a recap of your activity${newline}Full Atomic transcript:${newline}Older dialogue` }])).toBeNull();
@@ -151,13 +151,13 @@ it('keeps the returned preview usable when the following history refresh fails',
 });
 
 it('retries a lost confirm without resubmitting choices or reopening review', async () => {
-  const state: AtomicChatState = { backend: 'api', phase: 'closing', active: null, review_pending: true };
+  const state: AtomicChatState = { backend: 'api', phase: 'closing', active: null, preview_id: "saved" };
   const current = { ...useChatStore.getState().currentConversation!, atomic_chat_state: state };
   useChatStore.setState({ currentConversation: current });
-  const saved = { ...current, messages: [], atomic_chat_state: { ...state, review_pending: false } };
+  const saved = { ...current, messages: [], atomic_chat_state: { ...state, preview_id: undefined } };
   invoke.mockRejectedValueOnce('Lost acknowledgment').mockResolvedValueOnce(saved)
     .mockResolvedValueOnce({ status: 'already_ended' })
-    .mockResolvedValueOnce({ ...saved, atomic_chat_state: { ...state, phase: 'closed', review_pending: false } });
+    .mockResolvedValueOnce({ ...saved, atomic_chat_state: { ...state, phase: 'closed', preview_id: undefined } });
   const { endMemuSession } = useChatStore.getState();
   await endMemuSession({ action: 'confirm', preview_id: 'saved', send_conversation: true, send_summary: false });
   expect(useChatStore.getState().error).toBe('Lost acknowledgment');

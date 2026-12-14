@@ -71,6 +71,10 @@ it('renders a reopened saved recap as a summary in a read-only sitting', async (
     expect(input.props).toBeNull();
     const current = useChatStore.getState().currentConversation!;
     await act(async () => useChatStore.setState({ currentConversation: { ...current,
+      user_id: 'TestOwner', soul_id: 'TestSoul', atomic_chat_state: null } }));
+    expect(container.textContent).toContain('Start new sitting');
+    expect(input.props).toBeNull();
+    await act(async () => useChatStore.setState({ currentConversation: { ...current,
       atomic_chat_state: { ...current.atomic_chat_state!, backend: 'claude_code', maintenance: {
         attempt_id: 'purge', kind: 'purge', status: 'failed', error: 'Native files could not be removed',
         ordinary_disabled: false, awaiting_measurement: false, final_used: false,
@@ -90,9 +94,14 @@ it('renders a reopened saved recap as a summary in a read-only sitting', async (
       atomic_chat_state: { ...current.atomic_chat_state!, phase: 'closing' } }, isEndingSession: false }));
     expect(container.textContent).toContain('Use Retry close-out to finish saving');
     await act(async () => useChatStore.setState({ currentConversation: { ...current,
-      atomic_chat_state: { ...current.atomic_chat_state!, phase: 'closing', review_pending: true } } }));
+      atomic_chat_state: { ...current.atomic_chat_state!, phase: 'closing', preview_id: "p" } } }));
     expect(container.textContent).toContain('Use Retry close-out to review');
     expect(input.props!.disabled).toBe(true);
+    await act(async () => useChatStore.setState({ currentConversation: { ...current,
+      atomic_chat_state: { backend: 'api', active: null, phase: 'closing', preview_id: 'p',
+        recap: { request_message_id: 'control', outcome: { status: 'running' } } } } }));
+    expect(container.textContent).toContain('Preparing session recap');
+    expect(container.textContent).not.toContain('review what to send');
     await act(async () => useChatStore.setState({ currentConversation: { ...current,
       atomic_chat_state: { backend: 'api', phase: 'open', active: { user_message_id: 'missing-turn',
         status: 'uncertain', error: 'Unclear outcome' } } }, messages: [] }));
@@ -107,8 +116,8 @@ it('renders a reopened saved recap as a summary in a read-only sitting', async (
     await act(async () => useChatStore.setState({ currentConversation: { ...current, user_id: 'TestOwner', soul_id: 'TestSoul', atomic_chat_state: null },
       messages: [{ id: 'legacy-user', conversation_id: current.id, role: 'user', content: 'Legacy unanswered input',
         created_at: '', message_index: 0, tool_calls: [], citations: [] }] }));
-    expect(container.textContent).toContain('Retry reply');
-    expect(input.props!.disabled).toBe(true);
+    expect(container.textContent).not.toContain('Retry reply');
+    expect(container.textContent).toContain('Start new sitting');
   } finally {
     await act(async () => root.unmount());
     useChatStore.setState(previous);

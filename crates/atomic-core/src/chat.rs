@@ -416,7 +416,7 @@ pub(crate) fn bound_chat_state(
             backend: *backend,
             sitting_wide_citations: last_role.is_none(),
             phase: AtomicChatPhase::Open,
-            review_pending: false,
+            preview_id: None,
             delivery: Default::default(),
             previous_recap_requests: Vec::new(),
             active: None,
@@ -623,30 +623,32 @@ pub(crate) fn changed_chat_phase(
         return Err(AtomicCoreError::Conflict("Reconcile native maintenance before changing the sitting phase".into()));
     }
     use AtomicChatTransition::{Cancel, Confirm, Phase, Preview};
-    let idle = !state.active.as_ref().is_some_and(|turn| turn.status == AtomicChatTurnStatus::Running)
-        && state.recap.as_ref().is_none_or(|recap| matches!(recap.outcome, AtomicChatRecapOutcome::Complete { .. }));
+    let idle = !state.active.as_ref().is_some_and(|turn| turn.status == AtomicChatTurnStatus::Running);
+    let outcome = state.recap.as_ref().map(|recap| &recap.outcome);
+    let ready = idle && matches!(outcome, None | Some(AtomicChatRecapOutcome::Complete { .. }));
     match (state.phase, transition) {
         (AtomicChatPhase::Open, Preview | Phase(AtomicChatPhase::Closing)) => {
             state.phase = AtomicChatPhase::Closing;
-            state.review_pending = matches!(transition, Preview);
+            state.preview_id = matches!(transition, Preview).then(|| uuid::Uuid::new_v4().to_string());
         }
-        (AtomicChatPhase::Closing, Confirm(delivery)) if idle && state.review_pending => {
-            state.review_pending = false;
+        (AtomicChatPhase::Closing, Confirm(delivery)) if ready && state.preview_id.is_some() => {
+            state.preview_id = None;
             state.delivery = delivery;
         }
-        (AtomicChatPhase::Closing, Cancel) if idle && state.review_pending => {
-            state.review_pending = false;
+        (AtomicChatPhase::Closing, Cancel) if state.preview_id.is_some() && idle
+            && (ready || matches!(outcome, Some(AtomicChatRecapOutcome::Failed { .. }))) => {
+            state.preview_id = None;
             state.phase = AtomicChatPhase::Open;
             if let Some(recap) = state.recap.take() {
                 state.previous_recap_requests.push(recap.request_message_id);
-                // A completed recap supersedes the failed turn's native receipt.
+                // A recap supersedes the failed turn's native receipt.
                 // Never offer to replay that input or clear an uncertain outcome.
                 if state.active.as_ref().is_some_and(|turn| turn.status == AtomicChatTurnStatus::Failed) {
                     state.active = None;
                 }
             }
         }
-        (AtomicChatPhase::Closing, Phase(AtomicChatPhase::Closed)) if idle && !state.review_pending => {
+        (AtomicChatPhase::Closing, Phase(AtomicChatPhase::Closed)) if ready && state.preview_id.is_none() => {
             state.phase = AtomicChatPhase::Closed;
         }
         _ => {
@@ -726,9 +728,11 @@ pub(crate) fn prepared_chat_state(
     {
         return Err(conflict("Native maintenance is unresolved. Reload before continuing; blocked history can only close out."));
     }
+    // A cancelled failed recap has a control but no assistant row. It is not an unanswered user.
+    let last = last.filter(|message| !state.previous_recap_requests.contains(&message.id));
     match request {
         AtomicChatRequest::New { .. } => {
-            state = admitted_chat_state(Some(state), backend, role)?;
+            state = admitted_chat_state(Some(state), backend, last.map(|message| message.role.as_str()))?;
         }
         AtomicChatRequest::Retry { user_message_id } => {
             let last = last
@@ -1749,6 +1753,17 @@ mod tests {
         assert!(!old.sitting_wide_citations);
         assert!(bound_chat_state(None, &AtomicChatBackend::Api, None).unwrap().sitting_wide_citations);
         assert!(!bound_chat_state(None, &AtomicChatBackend::Api, Some("assistant")).unwrap().sitting_wide_citations);
+    }
+
+    #[test]
+    fn a_new_review_has_its_own_identity_even_without_any_messages() {
+        use AtomicChatTransition::{Cancel, Preview};
+        let open = bound_chat_state(None, &AtomicChatBackend::Api, None).unwrap();
+        let first = changed_chat_phase(open, Preview).unwrap();
+        let id = first.preview_id.clone().unwrap();
+        let resumed = changed_chat_phase(first, Cancel).unwrap();
+        let second = changed_chat_phase(resumed, Preview).unwrap();
+        assert_ne!(id, second.preview_id.unwrap());
     }
 
     #[test]
