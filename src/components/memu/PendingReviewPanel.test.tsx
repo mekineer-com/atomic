@@ -513,6 +513,41 @@ describe('PendingReviewPanel', () => {
     await act(async () => { root.unmount(); });
   });
 
+  it('sizes both dossier bodies to the taller text until explicitly collapsed', async () => {
+    transport.invoke.mockResolvedValue({
+      items: [], categories: [{ id: 'category:atlas', approved_summary: 'Old', summary: 'Draft' }],
+      soul_summaries: [], summaries_revision: 1,
+    });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<PendingReviewPanel />); });
+      const before = container.querySelector<HTMLTextAreaElement>('[aria-label="Approved summary"]')!;
+      const after = container.querySelector<HTMLTextAreaElement>('[aria-label="Proposed summary"]')!;
+      Object.defineProperty(before, 'scrollHeight', { value: 400 });
+      Object.defineProperty(after, 'scrollHeight', { get: () => after.value.length * 50 });
+      const heights = () => [before.style.height, after.style.height];
+      await act(async () => { before.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); });
+      expect(heights()).toEqual(['', '']);
+      const toggle = container.querySelector<HTMLButtonElement>('[aria-label="Expand dossier"]')!;
+      await act(async () => { toggle.click(); });
+      expect(heights()).toEqual(['400px', '400px']);
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(after, 'Longer draft');
+        after.dispatchEvent(new Event('input', { bubbles: true }));
+        after.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      });
+      expect(heights()).toEqual(['600px', '600px']);
+      expect(toggle.getAttribute('aria-label')).toBe('Collapse dossier');
+      await act(async () => { toggle.click(); });
+      expect(heights()).toEqual(['', '']);
+      expect(after.value).toBe('Longer draft');
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  });
+
   it('removes narrative self after Save + approve and uses matching text geometry', async () => {
     transport.invoke
       .mockResolvedValueOnce({

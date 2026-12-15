@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FocusEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FocusEvent } from 'react';
+import { FoldVertical, UnfoldVertical } from 'lucide-react';
 import { getTransport } from '../../lib/transport';
 import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsage, MemoryCitation } from '../../stores/atoms';
 import { matchesMemoryScope, reconcileMemoryCreation, type MemoryCreatedEvent } from '../../stores/atoms';
@@ -101,9 +102,10 @@ type PendingReviews = {
 
 type SummaryScrollPosition = { approved: number; draft: number };
 
-function fitSummary(textarea: HTMLTextAreaElement) {
-  textarea.style.height = '0';
-  textarea.style.height = `${textarea.scrollHeight + textarea.offsetHeight - textarea.clientHeight}px`;
+function fitSummary(...fields: HTMLTextAreaElement[]) {
+  for (const field of fields) field.style.height = '0';
+  const height = Math.max(...fields.map(field => field.scrollHeight + field.offsetHeight - field.clientHeight));
+  for (const field of fields) field.style.height = `${height}px`;
 }
 
 function collapseComparisons(event: FocusEvent<HTMLElement>) {
@@ -111,19 +113,20 @@ function collapseComparisons(event: FocusEvent<HTMLElement>) {
   event.currentTarget.querySelectorAll<HTMLTextAreaElement>('[data-summary-comparison]').forEach((field) => { field.style.height = ''; });
 }
 
-function ComparisonField({ label, value, scrollPosition, sizeClass, disabled, onChange }: {
+function ComparisonField({ label, value, scrollPosition, sizeClass, autoFit = true, disabled, onChange }: {
   label: string;
   value: string;
   scrollPosition: SummaryScrollPosition;
   sizeClass: string;
+  autoFit?: boolean;
   disabled?: boolean;
   onChange?: (text: string) => void;
 }) {
   const side = onChange ? 'draft' : 'approved';
   return <textarea aria-label={label} data-summary-comparison readOnly={!onChange || disabled}
     ref={(node) => { if (node) node.scrollTop = scrollPosition[side]; }}
-    onFocus={(event) => fitSummary(event.currentTarget)}
-    onInput={onChange && ((event) => fitSummary(event.currentTarget))}
+    onFocus={autoFit ? (event) => fitSummary(event.currentTarget) : undefined}
+    onInput={autoFit && onChange ? (event) => fitSummary(event.currentTarget) : undefined}
     onScroll={(event) => { scrollPosition[side] = event.currentTarget.scrollTop; }}
     className={`${sizeClass} overflow-y-scroll rounded border border-[var(--color-border)] bg-transparent p-2 font-sans text-sm leading-5 tracking-normal [scrollbar-gutter:stable] focus:overflow-y-auto ${onChange ? '' : 'text-[var(--color-text-secondary)]'}`}
     value={value} onChange={(event) => onChange?.(event.target.value)} />;
@@ -416,7 +419,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         <div
           className="grid gap-4 lg:grid-cols-[2fr_3fr]"
           onClickCapture={summariesStale ? (event) => {
-            if ((event.target as HTMLElement).closest('button, a')) {
+            if ((event.target as HTMLElement).closest('button:not([data-dossier-toggle]), a')) {
               event.preventDefault();
               event.stopPropagation();
             }
@@ -631,7 +634,28 @@ function GeneratedSummaryRow({
   const [description, setDescription] = useState(review.description ?? '');
   const [busy, setBusy] = useState(false);
   const previousUnapproved = kind === 'category' && review.approved_summary == null ? review.previous_summary : null;
-  const sizeClass = kind === 'category' ? 'min-h-[130px]' : 'min-h-[21rem]';
+  const before = review.approved_summary ?? previousUnapproved ?? '';
+  const sizeClass = kind === 'category' ? 'min-h-[130px] resize-none' : 'min-h-[21rem]';
+  const [expanded, setExpanded] = useState(false);
+  const comparison = useRef<HTMLDivElement>(null);
+  const toggleLabel = expanded ? 'Collapse dossier' : 'Expand dossier';
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    const fields = [...comparison.current!.querySelectorAll('textarea')];
+    fitSummary(...fields);
+    // Refit on text wrapping changes, not on the height change we just made.
+    let width = fields[0].clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === fields[0].clientWidth) return;
+      width = fields[0].clientWidth;
+      fitSummary(...fields);
+    });
+    observer.observe(fields[0]);
+    return () => {
+      observer.disconnect();
+      for (const field of fields) field.style.height = '';
+    };
+  }, [expanded, before, summary]);
   const edited = summary !== review.summary
     || (kind === 'category' && title !== (review.label ?? ''))
     || (kind === 'category' && description !== (review.description ?? ''));
@@ -685,7 +709,7 @@ function GeneratedSummaryRow({
   };
 
   return (
-    <article onBlur={collapseComparisons} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3">
+    <article onBlur={kind === 'category' ? undefined : collapseComparisons} className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-card)] p-3">
       {kind === 'category' ? (
         <div className="mb-3 space-y-2">
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
@@ -693,6 +717,11 @@ function GeneratedSummaryRow({
             <span>{review.active === false ? 'Inactive' : 'Active'}</span>
             {review.last_evidence_at && <span>Evidence: {formatDate(review.last_evidence_at)}</span>}
             {review.last_revised_at && <span>Revised: {formatDate(review.last_revised_at)}</span>}
+            <button type="button" data-dossier-toggle aria-label={toggleLabel} title={toggleLabel}
+              aria-expanded={expanded} onClick={() => setExpanded(value => !value)}
+              className="ml-auto rounded p-1 text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-hover)] hover:text-[var(--color-text-primary)]">
+              {expanded ? <FoldVertical size={18} /> : <UnfoldVertical size={18} />}
+            </button>
           </div>
           <input readOnly={disabled} className="w-full rounded border border-[var(--color-border)] bg-transparent p-2 text-sm font-medium" value={title} onChange={(e) => setTitle(e.target.value)} />
           <div className="grid gap-2 md:grid-cols-2">
@@ -701,9 +730,9 @@ function GeneratedSummaryRow({
           </div>
         </div>
       ) : <div className="mb-2 text-sm font-medium">{review.label ?? review.id}</div>}
-      <div className="grid gap-2 md:grid-cols-2">
-        <ComparisonField sizeClass={sizeClass} label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} value={review.approved_summary ?? previousUnapproved ?? ''} scrollPosition={scrollPosition} />
-        <ComparisonField sizeClass={sizeClass} label="Proposed summary" value={summary} scrollPosition={scrollPosition} disabled={disabled} onChange={setSummary} />
+      <div ref={comparison} className="grid gap-2 md:grid-cols-2">
+        <ComparisonField sizeClass={sizeClass} autoFit={kind !== 'category'} label={previousUnapproved != null ? 'Previous summary' : 'Approved summary'} value={before} scrollPosition={scrollPosition} />
+        <ComparisonField sizeClass={sizeClass} autoFit={kind !== 'category'} label="Proposed summary" value={summary} scrollPosition={scrollPosition} disabled={disabled} onChange={setSummary} />
       </div>
       {kind === 'category' && Boolean(review.citations?.length) && (
         <div className="mt-2">
