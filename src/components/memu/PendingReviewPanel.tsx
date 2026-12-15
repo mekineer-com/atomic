@@ -635,7 +635,7 @@ function GeneratedSummaryRow({
   const [busy, setBusy] = useState(false);
   const previousUnapproved = kind === 'category' && review.approved_summary == null ? review.previous_summary : null;
   const before = review.approved_summary ?? previousUnapproved ?? '';
-  const sizeClass = kind === 'category' ? 'min-h-[130px] resize-none' : 'min-h-[21rem]';
+  const sizeClass = kind === 'category' ? 'min-h-[130px]' : 'min-h-[21rem]';
   const [expanded, setExpanded] = useState(false);
   const comparison = useRef<HTMLDivElement>(null);
   const toggleLabel = expanded ? 'Collapse dossier' : 'Expand dossier';
