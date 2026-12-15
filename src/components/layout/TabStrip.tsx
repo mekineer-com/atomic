@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   DndContext,
@@ -316,11 +316,29 @@ export function TabStrip() {
   );
 
   const tabIds = useMemo(() => tabs.map((t) => t.id), [tabs]);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const hasTabs = tabs.length > 0;
 
-  if (tabs.length === 0) return null;
+  useEffect(() => {
+    const strip = stripRef.current;
+    if (!strip) return;
+    const scrollTabs = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || strip.scrollWidth <= strip.clientWidth) return;
+      const { deltaMode, deltaX, deltaY } = event;
+      if (Math.abs(deltaX) >= Math.abs(deltaY)) return;
+      const unit = deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+        : deltaMode === WheelEvent.DOM_DELTA_PAGE ? strip.clientWidth : 1;
+      event.preventDefault();
+      strip.scrollLeft += deltaY * unit;
+    };
+    strip.addEventListener('wheel', scrollTabs, { passive: false });
+    return () => strip.removeEventListener('wheel', scrollTabs);
+  }, [hasTabs]);
+
+  if (!hasTabs) return null;
 
   return (
-    <div className="flex items-center gap-1 overflow-x-auto scrollbar-auto-hide min-w-0 max-w-full py-0.5">
+    <div ref={stripRef} className="flex items-center gap-1 overflow-x-auto scrollbar-auto-hide min-w-0 max-w-full py-0.5">
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
         <SortableContext items={tabIds} strategy={horizontalListSortingStrategy}>
           {/* The parent (MainView) wraps the whole nav cluster in a
