@@ -56,6 +56,14 @@ pub async fn status(state: web::Data<AppState>) -> HttpResponse {
 }
 
 pub async fn list_pending(request: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
+    scoped_get(request, state, "pending").await
+}
+
+pub async fn memorize_progress(request: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
+    scoped_get(request, state, "memorize/progress").await
+}
+
+async fn scoped_get(request: HttpRequest, state: web::Data<AppState>, path: &str) -> HttpResponse {
     let config = match session(&state, &request).await {
         Ok(config) => config,
         Err(response) => return response,
@@ -65,11 +73,8 @@ pub async fn list_pending(request: HttpRequest, state: web::Data<AppState>) -> H
         Err(response) => return response,
     };
     match memu_json(
-        client.get(format!("{}/pending", config.base_url)).query(&[
-            ("user_id", config.user_id.as_str()),
-            ("soul_id", config.soul_id.as_str()),
-        ]),
-        "memU pending",
+        client.get(format!("{}/{path}", config.base_url)).query(&memu_proxy::scope_query(&config)),
+        path,
     )
     .await
     {

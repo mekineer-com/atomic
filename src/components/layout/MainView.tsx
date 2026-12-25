@@ -103,6 +103,7 @@ export function MainView({ soulSelector }: { soulSelector?: ReactNode }) {
 
   const [filterBarOpen, setFilterBarOpen] = useState(false);
   const [memuReviewsEnabled, setMemuReviewsEnabled] = useState(false);
+  const [memorizing, setMemorizing] = useState(false);
   const [compactControl, setCompactControl] = useState<'source' | 'soul' | null>(null);
   const compactControlsRef = useRef<HTMLDivElement>(null);
   const activeTab = tabs.find(tab => tab.id === activeTabId);
@@ -177,6 +178,24 @@ export function MainView({ soulSelector }: { soulSelector?: ReactNode }) {
       ignore = true;
     };
   }, []);
+
+  useEffect(() => {
+    setMemorizing(false);
+    if (!memuReviewsEnabled || !openAlmaMode) return;
+    let stopped = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const status = await getTransport().invoke<{ memorize_running: boolean }>('get_memu_memorize_progress');
+        if (!stopped) setMemorizing(status.memorize_running);
+      } catch {
+        if (!stopped) setMemorizing(false);
+      }
+      if (!stopped) timer = window.setTimeout(poll, 5000);
+    };
+    void poll();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [memuReviewsEnabled, openAlmaMode, identity?.userId, identity?.soulId]);
 
   // Debounced server-side search when searchQuery changes
   const searchTimerRef = useRef<ReturnType<typeof setTimeout>>();
@@ -606,6 +625,12 @@ export function MainView({ soulSelector }: { soulSelector?: ReactNode }) {
           <MessageCircle className="w-4 h-4" strokeWidth={2} />
         </button>
       </div>
+
+      {memorizing && (
+        <div role="status" className="border-b border-[var(--color-border)] bg-[var(--color-bg-hover)] px-4 py-2 text-sm">
+          Memorize is running. Please wait before editing memories or dossiers.
+        </div>
+      )}
 
       {/* Search results header - only show in atoms view */}
       {!reviewPanelOpen && !entityPanelOpen && isSemanticSearch && viewMode === 'atoms' && (

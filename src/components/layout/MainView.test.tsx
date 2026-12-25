@@ -71,6 +71,7 @@ beforeEach(() => {
   useAtomsStore.setState({ atoms: [], initialLoadComplete: true, semanticSearchResults: null });
   transport.invoke.mockImplementation((command: string, args?: { id: string }) => {
     if (command === 'get_memu_review_status') return Promise.resolve({ enabled: true });
+    if (command === 'get_memu_memorize_progress') return Promise.resolve({ memorize_running: false });
     if (command === 'get_atom_by_id') return Promise.resolve(memory(args!.id));
     if (command === 'list_memu_entities') return Promise.resolve({ entities: [] });
     if (command === 'get_memu_entity') {
@@ -128,6 +129,22 @@ function draftValues(reader: HTMLElement) {
 }
 
 describe('MainView entity reader lifecycle', () => {
+  it('shows a reminder during Memorize without discarding the open draft', async () => {
+    vi.useFakeTimers();
+    try {
+      await openEntity();
+      await edit(activeReader(), ['Still editing']);
+      transport.invoke.mockResolvedValueOnce({ memorize_running: true });
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(container.textContent).toContain('Memorize is running');
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(container.textContent).not.toContain('Memorize is running');
+      expect(draftValues(activeReader())[0]).toBe('Still editing');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(['resolves', 'rejects'])('shows a merged notice on Back even if a stale detail read %s', async outcome => {
     let settle!: () => void;
     let reads = 0;

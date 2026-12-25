@@ -111,6 +111,7 @@ export const COMMAND_MAP: Record<string, CommandSpec> = {
   },
 
   // ==================== memU Reviews ====================
+  get_memu_memorize_progress: { method: 'GET', path: '/api/memu/memorize/progress' },
   get_memu_review_status: {
     method: 'GET',
     path: '/api/memu/reviews/status',
