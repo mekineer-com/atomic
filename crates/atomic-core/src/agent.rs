@@ -8028,11 +8028,16 @@ mod tests {
             let (from, to) = if matches!(relation, "parallels" | "conflicts_with") { (43, 42) } else { (42, 43) };
             for action in ["add", "remove"] {
                 let repeated = relation == "evolved_into" && action == "add";
+                let usages = if relation == "evolved_into" {
+                    json!([{"name":"Harbor","id":"category:h","cited":true},
+                           {"name":"Routes","id":"category:r","cited":false}])
+                } else {
+                    json!([])
+                };
                 post().and(body_json(json!({"action":action,"relation":relation,"from":42,"to":43})))
                     .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                         "from":from,"relation":relation,"to":to,"changed":true,
-                        "dossier_usages":[{"name":"Harbor","id":"category:h","cited":true},
-                                          {"name":"Routes","id":"category:r","cited":false}]
+                        "dossier_usages":usages
                     }))).expect(if repeated { 2 } else { 1 }).mount(&server).await;
                 let id = format!("{action}-{relation}");
                 let reply = session.execute(&id, TOOL, args(action, relation)).await.unwrap();
@@ -8041,9 +8046,13 @@ mod tests {
                 assert_eq!(receipt["from"], format!("[M{from}]"));
                 assert_eq!(receipt["to"], format!("[M{to}]"));
                 assert_eq!(receipt["changed"], true);
-                assert_eq!(receipt["citing_dossiers"], json!(["Harbor (category:h)"]));
-                assert_eq!(receipt["filed_not_cited"], json!(["Routes (category:r)"]));
-                assert_eq!(receipt["reminder"], DOSSIER_REMINDER);
+                if relation == "evolved_into" {
+                    assert_eq!(receipt["citing_dossiers"], json!(["Harbor (category:h)"]));
+                    assert_eq!(receipt["filed_not_cited"], json!(["Routes (category:r)"]));
+                    assert_eq!(receipt["reminder"], DOSSIER_REMINDER);
+                } else {
+                    assert!(receipt.get("reminder").is_none());
+                }
                 assert!(matches!(rx.try_recv().unwrap(), MemuCommittedChange::MemoryLinkChanged {
                     from: a, relation: r, to: b, action: verb,
                 } if a == from && b == to && r == relation && verb == action));
