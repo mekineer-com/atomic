@@ -45,8 +45,8 @@ describe('PendingReviewPanel', () => {
       await act(async () => transport.listeners.get('memu-memory-link-changed')?.({
         user_id: 'TestOwner', soul_id: 'TestSoul', from: 1, to: 2,
       }));
-      expect(container.textContent).toContain('Caused by ← M1');
-      expect(container.textContent).toContain('Parallels ↔ M1');
+      expect(container.textContent).toContain('Caused by M1');
+      expect(container.textContent).toContain('Parallels M1');
       await act(async () => transport.listeners.get('atom-updated')?.({
         id: link.id, content: 'New seed', approved_at: '2026-01-01',
       }));

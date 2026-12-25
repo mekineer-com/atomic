@@ -95,7 +95,6 @@ export function MemoryReferences({ memory }: { memory: DossierFields }) {
           {memory.related_memories.map(link => {
             const [forward, inverse] = relationLabels[link.relation];
             const label = inverse && !link.outgoing ? inverse : forward;
-            const arrow = !inverse ? '↔' : link.outgoing ? '→' : '←';
             return (
               <button
                 key={`${link.id}:${link.relation}:${link.outgoing}`}
@@ -107,7 +106,7 @@ export function MemoryReferences({ memory }: { memory: DossierFields }) {
                   background: event.metaKey || event.ctrlKey,
                 })}
               >
-                {label} {arrow} M{link.memory_ref}
+                {label} M{link.memory_ref}
               </button>
             );
           })}

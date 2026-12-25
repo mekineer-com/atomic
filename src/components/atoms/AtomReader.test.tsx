@@ -1052,7 +1052,7 @@ describe('AtomReader related record changes', () => {
       expect(transport.invoke).toHaveBeenCalledTimes(1);
       await act(async () => emit('memu-memory-link-changed', change));
       const button = container.querySelector<HTMLButtonElement>('[title="A bloom"]')!;
-      expect(button.textContent).toBe('Evolved into → M2');
+      expect(button.textContent).toBe('Evolved into M2');
       button.click();
       expect(openReader).toHaveBeenCalledWith(link.id, undefined, { newTab: false, background: false });
       await act(async () => emit('atom-updated', { id: link.id }));
