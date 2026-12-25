@@ -32,8 +32,17 @@ export interface DossierUsage {
   ref?: string | null;
 }
 
+export interface RelatedMemory {
+  id: string;
+  memory_ref: number;
+  summary: string;
+  relation: 'causes' | 'shapes' | 'evokes' | 'evolved_into' | 'part_of' | 'conflicts_with' | 'parallels';
+  outgoing: boolean;
+}
+
 export interface DossierFields {
   memory_ref?: number | null;
+  related_memories?: RelatedMemory[] | null;
   description?: string | null;
   approved_description?: string | null;
   approved_summary?: string | null;

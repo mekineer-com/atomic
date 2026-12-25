@@ -1034,6 +1034,35 @@ describe('AtomReader related record changes', () => {
   };
   const emit = (event: string, payload: unknown) => transport.listeners.get(event)?.(payload);
 
+  it('opens a related memory and updates its preview on scoped link changes and edits', async () => {
+    const start = { ...original, memory_ref: 1 };
+    const link = { id: 'memory:m2', memory_ref: 2, summary: 'A bloom', relation: 'evolved_into', outgoing: true };
+    const change = { user_id: 'Fictional User', soul_id: 'Fictional Soul', from: 1, to: 2 };
+    transport.invoke.mockResolvedValueOnce(start).mockResolvedValueOnce({ ...start, related_memories: [link] })
+      .mockResolvedValueOnce({ ...start, related_memories: [{ ...link, summary: 'A red bloom' }] });
+    const openReader = vi.spyOn(useUIStore.getState(), 'openReader').mockImplementation(() => undefined);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<AtomReader atomId={start.id} viewKey="memory" />));
+      expect(container.textContent).toContain('Similar memories');
+      expect(container.textContent).not.toContain('Related');
+      await act(async () => emit('memu-memory-link-changed', { ...change, soul_id: 'Another' }));
+      await act(async () => emit('memu-memory-link-changed', { ...change, from: 3 }));
+      expect(transport.invoke).toHaveBeenCalledTimes(1);
+      await act(async () => emit('memu-memory-link-changed', change));
+      const button = container.querySelector<HTMLButtonElement>('[title="A bloom"]')!;
+      expect(button.textContent).toBe('Evolved into → M2');
+      button.click();
+      expect(openReader).toHaveBeenCalledWith(link.id, undefined, { newTab: false, background: false });
+      await act(async () => emit('atom-updated', { id: link.id }));
+      expect(button.title).toBe('A red bloom');
+    } finally {
+      openReader.mockRestore();
+      await act(async () => root.unmount());
+    }
+  });
+
   it('coalesces hidden citation and deletion invalidations into one detail read on activation', async () => {
     transport.invoke.mockResolvedValueOnce(dossier).mockResolvedValueOnce({ ...dossier, citations: [] });
     const container = document.createElement('div');

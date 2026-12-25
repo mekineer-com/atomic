@@ -4,7 +4,7 @@ import { getTransport } from '../../lib/transport';
 import type { AtomWithTags, DossierChangeDetail, DossierChangeEvent, DossierUsage, MemoryCitation } from '../../stores/atoms';
 import { matchesMemoryScope, reconcileMemoryCreation, type MemoryCreatedEvent } from '../../stores/atoms';
 import { formatDate } from '../../lib/date';
-import { DossierUsageLinks, MemoryCitationLinks } from './DossierMarkdown';
+import { MemoryReferences, MemoryCitationLinks } from './DossierMarkdown';
 import { MemoryDay, MemorySource, MemoryType } from './MemoryDay';
 
 type MemoryReview = {
@@ -17,6 +17,7 @@ type MemoryReview = {
   speaker_label?: string | null;
   happened_at?: string | null;
   dossier_usages?: DossierUsage[];
+  related_memories?: AtomWithTags['related_memories'];
   similar_to?: string[];
   similarity?: number;
 };
@@ -26,6 +27,7 @@ function memoryReview(atom: AtomWithTags): MemoryReview {
     id: atom.id, summary: atom.content, memory_type: atom.source ?? '', memory_ref: atom.memory_ref,
     source_role: atom.source_role, speaker_label: atom.speaker_label,
     happened_at: atom.published_at, dossier_usages: atom.dossier_usages,
+    related_memories: atom.related_memories,
   };
 }
 
@@ -142,8 +144,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
   const [summaryBusy, setSummaryBusy] = useState(false);
   const [hasDirtyReviews, setHasDirtyReviews] = useState(false);
   const [needsFullRead, setNeedsFullRead] = useState(true);
-  const [needsDeletionRead, setNeedsDeletionRead] = useState(false);
-  const [readingDeletions, setReadingDeletions] = useState(false);
+  const [needsReferenceRead, setNeedsReferenceRead] = useState(false);
+  const [readingReferences, setReadingReferences] = useState(false);
   const busyReviews = useRef(new Map<string, boolean>());
   const dirtyReviews = useRef(new Set<string>());
   const summariesRevision = useRef(0);
@@ -182,8 +184,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
     return position;
   }, []);
 
-  const loadReviews = useCallback(async (deletionsOnly = false) => {
-    if (deletionsOnly) setReadingDeletions(true);
+  const loadReviews = useCallback(async (referencesOnly = false) => {
+    if (referencesOnly) setReadingReferences(true);
     else {
       setLoading(true);
       setError(null);
@@ -194,8 +196,8 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         const fetched = await getTransport().invoke<PendingReviews>('list_pending_memu_reviews');
         if (stale.current) return;
         if (eventVersion !== reviewEvents.current || fetched.summaries_revision < summariesRevision.current) {
-          if (deletionsOnly) {
-            setNeedsDeletionRead(true);
+          if (referencesOnly) {
+            setNeedsReferenceRead(true);
             return;
           }
           if (!activeRef.current) {
@@ -207,13 +209,15 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
           setLoadFailed(true);
           return;
         }
-        if (deletionsOnly) {
-          // The list read supplies receipts and surviving excerpts, not new draft baselines.
-          setNeedsDeletionRead(false);
+        if (referencesOnly) {
+          // Refresh references and receipts without replacing draft baselines.
+          setNeedsReferenceRead(false);
           const byId = new Map(fetched.categories.map(category => [category.id, category]));
+          const memories = new Map(fetched.items.map(item => [item.id, item]));
           setReviews(current => ({
             ...current,
             recent_removals: fetched.recent_removals,
+            items: current.items.map(item => ({ ...item, related_memories: memories.get(item.id)?.related_memories })),
             categories: current.categories.map(category => {
               const latest = byId.get(category.id);
               return latest && latest.summary === category.summary
@@ -233,24 +237,24 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
       setSummariesStale(false);
     } catch (err) {
       setError(String(err));
-      if (!deletionsOnly) setLoadFailed(true);
+      if (!referencesOnly) setLoadFailed(true);
     } finally {
-      if (deletionsOnly) setReadingDeletions(false);
+      if (referencesOnly) setReadingReferences(false);
       else setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!active || stale.current || loading || readingDeletions) return;
+    if (!active || stale.current || loading || readingReferences) return;
     if (needsFullRead && dirtyReviews.current.size === 0 && busyReviews.current.size === 0) {
       setNeedsFullRead(false);
-      setNeedsDeletionRead(false);
+      setNeedsReferenceRead(false);
       void loadReviews();
-    } else if (needsDeletionRead) {
-      setNeedsDeletionRead(false);
+    } else if (needsReferenceRead) {
+      setNeedsReferenceRead(false);
       void loadReviews(true);
     }
-  }, [active, hasDirtyReviews, loading, loadReviews, needsDeletionRead, needsFullRead, readingDeletions, summaryBusy]);
+  }, [active, hasDirtyReviews, loading, loadReviews, needsReferenceRead, needsFullRead, readingReferences, summaryBusy]);
 
   useEffect(() => getTransport().subscribe<DossierChangeEvent>('memu-reviews-changed', (change) => {
     if (stale.current) return;
@@ -352,19 +356,30 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
         ? { ...category, citations: category.citations.map(citation => `memory:${citation.memory_id}` === id
           ? { ...citation, summary: atom.content } : citation) }
         : category);
-      if (busy && atom.previous_summary === undefined) return { ...current, categories };
-      if (atom.approved_at) return { ...current, categories, items: current.items.filter((item) => item.id !== id) };
+      const items = current.items.map(item => item.related_memories?.some(link => link.id === id)
+        ? { ...item, related_memories: item.related_memories.map(link => link.id === id
+          ? { ...link, summary: atom.content } : link) }
+        : item);
+      if (busy && atom.previous_summary === undefined) return { ...current, categories, items };
+      if (atom.approved_at) return { ...current, categories, items: items.filter((item) => item.id !== id) };
       const edited = atom.previous_summary === undefined ? null : {
         ...memoryReview(atom), previous_summary: atom.previous_summary,
       };
-      if (edited && !current.items.some(item => item.id === id)) {
-        return { ...current, categories, items: [...current.items, edited] };
+      if (edited && !items.some(item => item.id === id)) {
+        return { ...current, categories, items: [...items, edited] };
       }
-      return { ...current, categories, items: current.items.map(item => item.id === id
+      return { ...current, categories, items: items.map(item => item.id === id
         ? { ...item, summary: atom.content, memory_type: atom.source ?? item.memory_type, happened_at: atom.published_at,
-          source_role: atom.source_role, speaker_label: atom.speaker_label, ...edited } : item) };
+          source_role: atom.source_role, speaker_label: atom.speaker_label, ...edited,
+          related_memories: atom.related_memories ?? item.related_memories } : item) };
     });
   }), [markStale]);
+
+  useEffect(() => getTransport().subscribe('memu-memory-link-changed', (change: { user_id: string; soul_id: string }) => {
+    if (stale.current || !matchesMemoryScope(change)) return;
+    reviewEvents.current += 1;
+    setNeedsReferenceRead(true);
+  }), []);
 
   useEffect(() => getTransport().subscribe<{ id: string; by_agent?: boolean }>('memu-memory-deleted', ({ id, by_agent }) => {
     if (stale.current) return;
@@ -376,12 +391,14 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
     }
     setReviews((current) => ({
       ...current,
-      items: current.items.filter(item => item.id !== id),
+      items: current.items.filter(item => item.id !== id).map(item => ({
+        ...item, related_memories: item.related_memories?.filter(link => link.id !== id),
+      })),
       categories: current.categories.map(category => category.citations?.some(citation => `memory:${citation.memory_id}` === id)
         ? { ...category, citations: category.citations.filter(citation => `memory:${citation.memory_id}` !== id) }
         : category),
     }));
-    if (by_agent) setNeedsDeletionRead(true);
+    if (by_agent) setNeedsReferenceRead(true);
   }), [markStale]);
 
   const acceptRevision = (revision: number) => {
@@ -406,7 +423,7 @@ export function PendingReviewPanel({ onStale, active = true }: { onStale?: () =>
             <h2 className="text-lg font-semibold text-[var(--color-text-primary)]">memU review</h2>
             <p className="text-sm text-[var(--color-text-secondary)]">Approve agent edits and pending memories.</p>
           </div>
-          {!summariesStale && <button type="button" disabled={loading || readingDeletions || hasDirtyReviews || summaryBusy} title={hasDirtyReviews ? 'Save or discard edits before refreshing' : undefined} onClick={() => void loadReviews()} className="rounded border border-[var(--color-border)] px-3 py-1.5 text-sm disabled:opacity-50">Refresh</button>}
+          {!summariesStale && <button type="button" disabled={loading || readingReferences || hasDirtyReviews || summaryBusy} title={hasDirtyReviews ? 'Save or discard edits before refreshing' : undefined} onClick={() => void loadReviews()} className="rounded border border-[var(--color-border)] px-3 py-1.5 text-sm disabled:opacity-50">Refresh</button>}
         </div>
 
         {loading && <p className="text-sm text-[var(--color-text-secondary)]">Loading...</p>}
@@ -589,10 +606,7 @@ function MemoryRow({
           <ComparisonField sizeClass="block min-h-28 w-full" label={item.previous_summary === undefined ? 'Memory summary' : 'After'} value={summary} scrollPosition={scrollPosition} disabled={disabled || busy} onChange={setSummary} />
         </label>
       </div>
-      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
-        {item.memory_ref && <span className="font-medium text-[var(--color-text-secondary)]">M{item.memory_ref}</span>}
-        <DossierUsageLinks usages={item.dossier_usages} />
-      </div>
+      <MemoryReferences memory={item} />
       <div className="mt-2 flex gap-2">
         <button disabled={busy || disabled} className="rounded bg-[var(--color-accent)] px-3 py-1 text-sm text-white transition enabled:hover:brightness-110 enabled:focus-visible:outline enabled:focus-visible:outline-2 enabled:focus-visible:outline-offset-2 enabled:focus-visible:outline-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-[0.45]" onClick={() => run(() => getTransport().invoke(edited ? 'update_memory_summary' : 'approve_memory', {
           id: item.id, displayed_summary: item.summary,

@@ -6,7 +6,7 @@ import { Input } from '../ui/Input';
 import { TagChip } from '../tags/TagChip';
 import { TagSelector } from '../tags/TagSelector';
 import { MiniGraphPreview } from '../canvas/MiniGraphPreview';
-import { dossierAtom, useAtomsStore, type AtomWithTags, type DossierChangeEvent, type SemanticSearchResult, type SimilarAtomResult } from '../../stores/atoms';
+import { dossierAtom, matchesMemoryScope, useAtomsStore, type AtomWithTags, type DossierChangeEvent, type SemanticSearchResult, type SimilarAtomResult } from '../../stores/atoms';
 import { useTagsStore } from '../../stores/tags';
 import { useUIStore } from '../../stores/ui';
 import { useCanvasStore } from '../../stores/canvas';
@@ -17,7 +17,7 @@ import type { EntityMergedEvent } from '../../lib/transport/types';
 import { findSimilarAtoms } from '../../lib/api';
 import { readerEditorActions } from '../../lib/reader-editor-bridge';
 import { currentIdentity } from '../../lib/openalma-identity';
-import { DossierMarkdown, DossierUsageLinks, MemoryCitationLinks } from '../memu/DossierMarkdown';
+import { DossierMarkdown, MemoryReferences, MemoryCitationLinks } from '../memu/DossierMarkdown';
 import { MemoryEntityControls } from '../memu/EntityManager';
 import { MemoryDay, MemorySource, MemoryType } from '../memu/MemoryDay';
 import { atomLinkExtension, type AtomLinkSuggestion, type AtomLinkSuggestionSource } from '../../editor/atom-links';
@@ -303,6 +303,8 @@ export function AtomReader({
       if (updated.id === atomId) {
         // The list store may also receive this event, but its payload lacks full detail.
         if (updated.updated_at) lastFetchedAt.current = updated.updated_at;
+      } else if (memoryReader) {
+        if (displayed && !displayed.related_memories?.some(link => link.id === updated.id)) return;
       } else if (!categoryReader || (displayed
         && !displayed.members?.some(member => member.id === updated.id)
         && !displayed.citations?.some(citation => `memory:${citation.memory_id}` === updated.id))) {
@@ -310,6 +312,14 @@ export function AtomReader({
       }
       void refreshAtom().catch(console.error);
     });
+    const onLink = memoryReader ? transport.subscribe('memu-memory-link-changed', (change: {
+      user_id: string; soul_id: string; from: number; to: number;
+    }) => {
+      const ref = atomRef.current?.memory_ref;
+      if (matchesMemoryScope(change) && (ref == null || ref === change.from || ref === change.to)) {
+        void refreshAtom().catch(console.error);
+      }
+    }) : null;
     const onReview = transport.subscribe<DossierChangeEvent>('memu-reviews-changed', change => {
       if (memoryReader) {
         // A prose change can add the first citation, so existing usages cannot filter it.
@@ -330,7 +340,7 @@ export function AtomReader({
         void refreshAtom().catch(console.error);
       }
     }) : null;
-    return () => { onUpdate(); onReview(); onDelete(); onMerge?.(); };
+    return () => { onUpdate(); onLink?.(); onReview(); onDelete(); onMerge?.(); };
   }, [atomId, categoryReader, memoryReader, memuReader, refreshAtom]);
 
   // Watch the atoms store for updates to the currently viewed atom
@@ -1037,12 +1047,7 @@ function AtomReaderContent({
                     {memuError && (
                       <p className="rounded border border-red-500/40 bg-red-500/10 p-2 text-sm text-red-500">{memuError}</p>
                     )}
-                    {isMemuMemory && (
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
-                        {atom.memory_ref && <span className="font-medium text-[var(--color-text-secondary)]">M{atom.memory_ref}</span>}
-                        <DossierUsageLinks usages={atom.dossier_usages} />
-                      </div>
-                    )}
+                    {isMemuMemory && <MemoryReferences memory={atom} />}
                     {isMemuCategory && memuEditing && <MemoryCitationLinks citations={atom.citations} />}
                     {isMemuCategory && (
                       <DossierMembershipControls
@@ -1323,7 +1328,7 @@ function SidebarRelatedAtoms({ atomId, onAtomClick }: { atomId: string; onAtomCl
         onClick={() => setIsCollapsed(!isCollapsed)}
         className="flex items-center justify-between w-full text-xs font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] transition-colors"
       >
-        <span>Related atoms</span>
+        <span>{atomId.startsWith('memory:') ? 'Similar memories' : 'Related atoms'}</span>
         <ChevronDown className={`w-3 h-3 transition-transform ${isCollapsed ? '' : 'rotate-180'}`} strokeWidth={2} />
       </button>
       {!isCollapsed && (

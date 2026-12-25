@@ -303,6 +303,7 @@ pub fn atom_from_node(node: &Value) -> Value {
         "last_revised_at": node["last_revised_at"].clone(),
         "citations": node["citations"].clone(),
         "dossier_usages": node["dossier_usages"].clone(),
+        "related_memories": node["related_memories"].clone(),
         "entity_ids": entity_ids,
         "entity_names": entity_names,
         "summaries_revision": node["summaries_revision"].clone(),
@@ -347,8 +348,12 @@ mod tests {
         };
         assert_eq!(url.path(), "/root/entity:a%2Fb%3Fc");
 
-        let atom = atom_from_node(&json!({"id": "memory:m1", "memory_ref": 42, "entity_ids": null}));
+        let atom = atom_from_node(&json!({
+            "id": "memory:m1", "memory_ref": 42, "entity_ids": null,
+            "related_memories": [{"id": "memory:m2", "memory_ref": 43, "relation": "causes"}],
+        }));
         assert_eq!(atom["memory_ref"], 42);
+        assert_eq!(atom["related_memories"][0]["id"], "memory:m2");
         assert_eq!(atom["entity_ids"], json!([]));
         assert_eq!(atom["entity_names"], json!([]));
         assert!(atom.get("members").is_none());

@@ -1,6 +1,6 @@
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { DossierUsage, MemoryCitation } from '../../stores/atoms';
+import type { DossierFields, DossierUsage, MemoryCitation } from '../../stores/atoms';
 import { useUIStore } from '../../stores/ui';
 
 export const safeDossierHref = (href?: string) => href && /^(https?:|mailto:|#)/i.test(href) ? href : undefined;
@@ -71,7 +71,53 @@ export function MemoryCitationLinks({ citations = [] }: { citations?: MemoryCita
   );
 }
 
-export function DossierUsageLinks({ usages = [] }: { usages?: DossierUsage[] }) {
+const relationLabels = {
+  causes: ['Causes', 'Caused by'],
+  shapes: ['Shapes', 'Shaped by'],
+  evokes: ['Evokes', 'Evoked by'],
+  evolved_into: ['Evolved into', 'Evolved from'],
+  part_of: ['Part of', 'Includes'],
+  conflicts_with: ['Conflicts with'],
+  parallels: ['Parallels'],
+};
+
+export function MemoryReferences({ memory }: { memory: DossierFields }) {
+  const openReader = useUIStore(s => s.openReader);
+  return (
+    <div className="space-y-1 text-xs text-[var(--color-text-tertiary)]">
+      <div className="flex flex-wrap items-center gap-2">
+        {memory.memory_ref && <span className="font-medium text-[var(--color-text-secondary)]">M{memory.memory_ref}</span>}
+        <DossierUsageLinks usages={memory.dossier_usages} />
+      </div>
+      {!!memory.related_memories?.length && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span>Related</span>
+          {memory.related_memories.map(link => {
+            const [forward, inverse] = relationLabels[link.relation];
+            const label = inverse && !link.outgoing ? inverse : forward;
+            const arrow = !inverse ? '↔' : link.outgoing ? '→' : '←';
+            return (
+              <button
+                key={`${link.id}:${link.relation}:${link.outgoing}`}
+                type="button"
+                title={link.summary}
+                className="cursor-pointer rounded-full border border-[var(--color-border)] px-2 py-0.5 hover:text-[var(--color-text-primary)]"
+                onClick={event => openReader(link.id, undefined, {
+                  newTab: event.metaKey || event.ctrlKey,
+                  background: event.metaKey || event.ctrlKey,
+                })}
+              >
+                {label} {arrow} M{link.memory_ref}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DossierUsageLinks({ usages = [] }: { usages?: DossierUsage[] }) {
   const openReader = useUIStore(s => s.openReader);
   if (usages.length === 0) return null;
   return (

@@ -24,6 +24,43 @@ afterEach(() => {
 });
 
 describe('PendingReviewPanel', () => {
+  it('refreshes incoming and symmetric links without replacing a draft', async () => {
+    sessionStorage.setItem('openalma.user', 'TestOwner');
+    sessionStorage.setItem('openalma.soul', 'TestSoul');
+    const item = { id: 'memory:b', memory_ref: 2, memory_type: 'knowledge', summary: 'A sprout' };
+    const link = { id: 'memory:a', memory_ref: 1, summary: 'A seed', outgoing: false };
+    const snapshot = { items: [item], categories: [], soul_summaries: [], summaries_revision: 0 };
+    transport.invoke.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ ...snapshot, items: [{ ...item,
+      related_memories: [{ ...link, relation: 'causes' }, { ...link, relation: 'parallels' }],
+    }] });
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<PendingReviewPanel />));
+      const draft = container.querySelector<HTMLTextAreaElement>('[aria-label="Memory summary"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft, 'Unsaved');
+        draft.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => transport.listeners.get('memu-memory-link-changed')?.({
+        user_id: 'TestOwner', soul_id: 'TestSoul', from: 1, to: 2,
+      }));
+      expect(container.textContent).toContain('Caused by ← M1');
+      expect(container.textContent).toContain('Parallels ↔ M1');
+      await act(async () => transport.listeners.get('atom-updated')?.({
+        id: link.id, content: 'New seed', approved_at: '2026-01-01',
+      }));
+      expect(container.querySelectorAll('[title="New seed"]')).toHaveLength(2);
+      await act(async () => transport.listeners.get('memu-memory-deleted')?.({ id: link.id }));
+      expect(container.textContent).not.toContain('Related');
+      expect(draft.value).toBe('Unsaved');
+      expect(draft.readOnly).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      sessionStorage.clear();
+    }
+  });
+
   it.each(['dirty', 'late', 'late while dirty'] as const)('keeps current wording after a mention notification (%s)', async scenario => {
     const id = 'memory:atlas';
     const original = { id, summary: 'Old atlas wording', memory_type: 'knowledge', updated_at: '2026-12-08T10:00:00+00:00' };
