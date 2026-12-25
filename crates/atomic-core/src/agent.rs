@@ -745,6 +745,15 @@ fn source_entity_id(speaker_id: Option<&str>) -> Option<&str> {
     speaker_id.filter(|id| id.starts_with("entity:"))
 }
 
+fn append_memory_links(lines: &mut Vec<String>, node: &MemuNode) {
+    if node.memory_links.is_empty() { return; }
+    lines.push("Memory links (other memory's day):".into());
+    for link in &node.memory_links {
+        lines.push(format!("[M{}] {} [M{}] ({})", link.from, link.relation, link.to,
+            link.day.as_deref().unwrap_or("day unknown")));
+    }
+}
+
 fn render_memu_node(node: &MemuNode) -> String {
     let mut lines = vec![format!("kind: {}", node.kind)];
     if node.memory_ref.is_none() {
@@ -761,12 +770,8 @@ fn render_memu_node(node: &MemuNode) -> String {
         if !node.successor_ids.is_empty() {
             lines.push(format!("Read the newer record with get_atom: {}", node.successor_handles().join(", ")));
         }
-    } else if !node.memory_links.is_empty() {
-        lines.push("Memory links (other memory's day):".into());
-        for link in &node.memory_links {
-            lines.push(format!("[M{}] {} [M{}] ({})", link.from, link.relation, link.to,
-                link.day.as_deref().unwrap_or("day unknown")));
-        }
+    } else {
+        append_memory_links(&mut lines, node);
     }
     for dossier in &node.dossier_usages {
         let usage = if dossier.cited { "Cited in" } else { "Filed in (not cited)" };
@@ -880,11 +885,12 @@ fn memu_node_to_atom(node: MemuNode) -> AtomWithTags {
 
 fn memu_node_to_search_result(node: MemuNode) -> SemanticSearchResult {
     let score = node.score.unwrap_or(1.0);
-    let summary = node.summary.clone();
+    let mut lines = vec![node.summary.clone()];
+    append_memory_links(&mut lines, &node);
     SemanticSearchResult {
         atom: memu_node_to_atom(node),
         similarity_score: score,
-        matching_chunk_content: summary,
+        matching_chunk_content: lines.join("\n"),
         matching_chunk_index: 0,
         match_snippet: None,
         match_offsets: None,
@@ -2335,6 +2341,14 @@ fn recap_messages(
             } else {
                 json!("completed")
             };
+            // Without a saved pair, identify the attempt, not a confirmed change.
+            if call.tool_name == "set_memory_link" && !outcome.is_object() {
+                for key in ["relation", "from", "to"] {
+                    if let Some(value) = call.tool_input[key].as_str() {
+                        input.insert(key.into(), json!(value.chars().take(160).collect::<String>()));
+                    }
+                }
+            }
             actions.push(json!({
                 "tool": call.tool_name,
                 "input": input,
@@ -3087,8 +3101,9 @@ impl ChatToolSession {
                         let result_text = results
                             .iter()
                             .map(|(r, reference)| {
+                                let excerpt = if reference.is_some() { &r.atom.atom.content } else { &r.matching_chunk_content };
                                 let index = self.add_citation(r.atom.atom.id.clone(), Some(r.matching_chunk_index),
-                                    r.matching_chunk_content.chars().take(200).collect(), *reference);
+                                    excerpt.chars().take(200).collect(), *reference);
                                 let marker = citation_marker(index, *reference);
                                 let detail = format!("similarity: {:.2}", r.similarity_score);
                                 let detail = if reference.is_some() {
@@ -6637,7 +6652,8 @@ mod tests {
                 );
                 ResponseTemplate::new(200).set_body_json(json!({"nodes": [
                     {"id": "category:one", "kind": "category", "summary": "A fictional voyage"},
-                    {"id": "memory:two", "kind": "memory", "memory_ref": 2, "summary": "A fictional observatory"},
+                    {"id": "memory:two", "kind": "memory", "memory_ref": 2, "summary": "A fictional observatory",
+                     "memory_links": [{"from":2,"relation":"evolved_into","to":17,"day":"2026-03-05"}]},
                 ]}))
             })
             .expect(3)
@@ -6674,6 +6690,7 @@ mod tests {
             .unwrap();
         assert!(result.content.starts_with("[8] (atom_id: category:one, similarity:"));
         assert!(result.content.contains("[M2] (similarity:"));
+        assert!(result.content.contains("[M2] evolved_into [M17] (2026-03-05)"));
         assert!(!result.content.contains("memory:two"));
         let missing_type = session
             .execute("native-missing-type", "create_atom", json!({"content": "Fictional memory"}))
@@ -8086,6 +8103,17 @@ mod tests {
         let digest = recap.last().unwrap().content.as_deref().unwrap();
         assert!(digest.contains("\"changed\":false") && digest.contains("\"relation\":\"evolved_into\""));
         assert!(!digest.contains(DOSSIER_REMINDER) && !digest.contains("category:h"));
+        let actions: Vec<serde_json::Value> = serde_json::from_str(digest.rsplit_once('\n').unwrap().1).unwrap();
+        for target in ["[M45]", "[M46]"] {
+            let failed = actions.iter().find(|row| row["input"]["to"] == target).unwrap();
+            assert_eq!(failed["input"], json!({"action":"add","relation":"evolved_into","from":"[M42]","to":target}));
+            assert_eq!(failed["status"], "failed");
+            if target == "[M45]" {
+                assert!(failed["outcome"].as_str().unwrap().contains("409"));
+            } else {
+                assert_eq!(failed["outcome"], "unknown");
+            }
+        }
         server.verify().await;
     }
 

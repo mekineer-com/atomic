@@ -320,8 +320,9 @@ fn input_plan(
         return Err(refused("This sitting's native initialization is unconfirmed. Keep its history; do not create a replacement session."));
     }
     let retry = matches!(request, ChatRequest::Retry { .. });
-    if matches!(request, ChatRequest::New { .. }) && receipt.status != "complete"
-        && !(receipt.purpose == "recap" && receipt.status == "failed") {
+    let abandoned_recap = receipt.purpose == "recap"
+        && matches!(receipt.status.as_str(), "failed" | "uncertain");
+    if matches!(request, ChatRequest::New { .. }) && receipt.status != "complete" && !abandoned_recap {
         return Err(refused("The previous native turn is unfinished. Retry known failed work or close out from saved history."));
     }
     if retry
@@ -1386,6 +1387,14 @@ mod tests {
         assert!(input_plan(&failed, &next, None).is_err());
         failed.turn.as_mut().unwrap().purpose = "recap".into();
         assert_eq!(input_plan(&failed, &next, None).unwrap(), (Operation::Continue, false));
+        let mut interrupted = evidence("unknown", true, false);
+        interrupted.turn.as_mut().unwrap().status = "uncertain".into();
+        assert!(input_plan(&interrupted, &next, None).is_err());
+        interrupted.turn.as_mut().unwrap().purpose = "recap".into();
+        assert_eq!(input_plan(&interrupted, &next, None).unwrap(), (Operation::Continue, false));
+        assert!(input_plan(&interrupted, &retry, None).is_err());
+        interrupted.writer_idle = None;
+        assert!(input_plan(&interrupted, &next, None).is_err());
         failed.writer_idle = Some(false);
         assert!(input_plan(&failed, &next, None).is_err());
         for idle in [None, Some(false)] {
