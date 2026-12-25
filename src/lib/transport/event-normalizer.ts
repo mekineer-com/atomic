@@ -40,6 +40,8 @@ export function normalizeServerEvent(data: Record<string, unknown>): NormalizedE
       } };
     case 'MemuEntityCreated':
       return { event: 'memu-entity-created', payload: data.entity };
+    case 'MemuMemoryLinkChanged':
+      return { event: 'memu-memory-link-changed', payload: data };
     case 'MemuEntityMerged':
       return { event: 'memu-entity-merged', payload: {
         keep_id: data.keep_id, duplicate_id: data.duplicate_id,

@@ -24,7 +24,7 @@ vi.mock('../lib/transport', () => {
 });
 vi.mock('../lib/openalma-identity', () => ({ currentIdentity: () => ({ userId: 'TestOwner', soulId: 'TestSoul' }) }));
 
-it('invalidates canvas labels and removes only the merged duplicate reader', async () => {
+it('invalidates the canvas for a merge or a link change, closing only the duplicate reader', async () => {
   const root = createRoot(document.createElement('div'));
   const remove = vi.spyOn(useUIStore.getState(), 'removeAtomFromTabs').mockImplementation(() => {});
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
@@ -38,6 +38,13 @@ it('invalidates canvas labels and removes only the merged duplicate reader', asy
     await act(async () => handlers.get(event.event)?.(event.payload as Record<string, unknown>));
     expect(remove).toHaveBeenCalledExactlyOnceWith('entity:duplicate');
     expect(useCanvasStore.getState().canvasInvalidation).toBe(before + 1);
+    for (const soul_id of ['OtherSoul', 'TestSoul']) {
+      const link = normalizeServerEvent({ type: 'MemuMemoryLinkChanged', user_id: 'TestOwner', soul_id,
+        action: 'add', from: 7, relation: 'causes', to: 9 })!;
+      await act(async () => handlers.get(link.event)?.(link.payload as Record<string, unknown>));
+    }
+    expect(useCanvasStore.getState().canvasInvalidation).toBe(before + 2);
+    expect(remove).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => root.unmount());
     remove.mockRestore();

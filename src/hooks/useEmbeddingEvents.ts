@@ -141,6 +141,10 @@ export function useEmbeddingEvents() {
         scheduleStatusReconcile();
       }));
 
+      unsubs.push(transport.subscribe('memu-memory-link-changed', (change: { user_id: string; soul_id: string }) => {
+        if (matchesMemoryScope(change)) useCanvasStore.getState().invalidateCanvasData();
+      }));
+
       unsubs.push(transport.subscribe<EntityMergedEvent>('memu-entity-merged', ({ duplicate_id }) => {
         useUIStore.getState().removeAtomFromTabs(`entity:${duplicate_id}`);
         useCanvasStore.getState().invalidateCanvasData();

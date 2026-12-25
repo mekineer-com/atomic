@@ -561,12 +561,12 @@ mod tests {
     fn memu_canvas_does_not_invent_similarity_edges() {
         let data = memu_canvas_data(MemuCanvasSource {
             atoms: vec![atom("memory:a"), atom("memory:b")],
-            edges: vec![edge("memory:a", "memory:b", "caused_by")],
+            edges: vec![edge("memory:a", "memory:b", "causes")],
             timing_ms: BTreeMap::new(),
         });
 
         assert_eq!(data.edges.len(), 1);
-        assert_eq!(data.edges[0].predicate.as_deref(), Some("caused_by"));
+        assert_eq!(data.edges[0].predicate.as_deref(), Some("causes"));
     }
 
     #[test]
@@ -574,7 +574,7 @@ mod tests {
         let data = memu_canvas_data(MemuCanvasSource {
             atoms: vec![atom("memory:a"), atom("memory:b")],
             edges: vec![
-                edge("memory:a", "memory:b", "caused_by"),
+                edge("memory:a", "memory:b", "causes"),
                 edge("memory:a", "memory:b", "similarity"),
             ],
             timing_ms: BTreeMap::new(),
@@ -585,7 +585,7 @@ mod tests {
             .iter()
             .map(|edge| edge.predicate.as_deref().unwrap_or(""))
             .collect();
-        assert_eq!(layers, HashSet::from(["caused_by", "similarity"]));
+        assert_eq!(layers, HashSet::from(["causes", "similarity"]));
     }
 
     #[test]
@@ -612,17 +612,17 @@ mod tests {
         let data = memu_canvas_data(MemuCanvasSource {
             atoms: vec![atom("memory:a"), atom("memory:b")],
             edges: vec![
-                edge("memory:a", "memory:b", "caused_by"),
-                edge("memory:b", "memory:a", "caused_by"),
+                edge("memory:a", "memory:b", "parallels"),
+                edge("memory:b", "memory:a", "parallels"),
             ],
             timing_ms: BTreeMap::new(),
         });
 
-        let caused_by_count = data
+        let parallels_count = data
             .edges
             .iter()
-            .filter(|edge| edge.predicate.as_deref() == Some("caused_by"))
+            .filter(|edge| edge.predicate.as_deref() == Some("parallels"))
             .count();
-        assert_eq!(caused_by_count, 1);
+        assert_eq!(parallels_count, 1);
     }
 }

@@ -570,6 +570,16 @@ mod tests {
         }
         assert_eq!(merge["properties"]["action"]["enum"], json!(["preview", "apply"]));
         assert_eq!(merge["properties"]["action"]["default"], "preview");
+        let link = &tools.iter().find(|tool| tool["name"] == "set_memory_link").unwrap()["inputSchema"];
+        assert_eq!(link["required"], json!(["action","relation","from","to"]));
+        assert_eq!(link["additionalProperties"], false);
+        assert_eq!(link["properties"]["action"]["enum"], json!(["add","remove"]));
+        assert_eq!(link["properties"]["relation"]["enum"], json!([
+            "evolved_into","causes","shapes","parallels","evokes","conflicts_with","part_of"
+        ]));
+        for key in ["from", "to"] {
+            assert_eq!(link["properties"][key]["type"], "string");
+        }
         for name in ["edit_atom", "file_memory"] {
             let schema = &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
             assert_eq!(schema["properties"]["dossier_version"]["type"], "string");

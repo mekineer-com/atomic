@@ -111,6 +111,12 @@ pub enum ChatEvent {
 
 // ==================== Tool Definitions ====================
 
+const MEMORY_LINK_RELATIONS: [&str; 7] = [
+    "evolved_into", "causes", "shapes", "parallels", "evokes", "conflicts_with", "part_of",
+];
+const DOSSIER_REMINDER: &str =
+    "Check the listed dossiers and correct any outdated prose or timeline entries now.";
+
 fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
     let mut tools = vec![
         ToolDefinition::new(
@@ -268,6 +274,26 @@ fn get_tools(memu_backed: bool) -> Vec<ToolDefinition> {
                 "entity_id":{"type":"string","description":"Exact entity: ID from read, search, or creation."},
                 "action":{"type":"string","enum":["attach","detach"]}
             },"required":["atom_id","entity_id","action"]}),
+        ));
+        tools.push(ToolDefinition::new(
+            "set_memory_link",
+            r#"Read both memories with `get_atom` before adding or removing a link. Both memories stay visible.
+
+| Link | Meaning | From → To |
+|---|---|---|
+| `evolved_into` | Changed over time | Earlier → Later |
+| `causes` | Direct cause | Cause → Effect |
+| `shapes` | Lasting influence | Influence → Outcome |
+| `parallels` | Shared pattern | Either order |
+| `evokes` | Emotional association | Trigger → What's remembered |
+| `conflicts_with` | Unresolved contradiction | Either order |
+| `part_of` | Belongs to an episode | Memory → Episode |"#,
+            json!({"type":"object","additionalProperties":false,"properties":{
+                "action":{"type":"string","enum":["add","remove"]},
+                "relation":{"type":"string","enum":MEMORY_LINK_RELATIONS,"description":"The link from the table."},
+                "from":{"type":"string","description":"The first [M#] in the order shown above."},
+                "to":{"type":"string","description":"The second [M#] in the order shown above."}
+            },"required":["action","relation","from","to"]}),
         ));
         tools.push(ToolDefinition::new(
             "merge_entities",
@@ -575,6 +601,8 @@ struct MemuNode {
     #[serde(default)]
     successor_refs: HashMap<String, String>,
     #[serde(default)]
+    memory_links: Vec<MemoryLink>,
+    #[serde(default)]
     dossier_usages: Vec<MemuDossierUsage>,
     #[serde(default)]
     members: Vec<MemuDossierMember>,
@@ -604,10 +632,28 @@ struct MemuNode {
 }
 
 #[derive(Debug, Deserialize)]
+struct MemoryLink {
+    from: i64,
+    relation: String,
+    to: i64,
+    day: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct MemuDossierUsage {
     id: String,
     name: String,
     cited: bool,
+}
+
+fn add_dossier_feedback(result: &mut serde_json::Value, usages: &[MemuDossierUsage]) {
+    if usages.is_empty() { return; }
+    for (cited, key) in [(true, "citing_dossiers"), (false, "filed_not_cited")] {
+        let names: Vec<_> = usages.iter().filter(|usage| usage.cited == cited)
+            .map(|usage| format!("{} ({})", usage.name, usage.id)).collect();
+        if !names.is_empty() { result[key] = json!(names); }
+    }
+    result["reminder"] = json!(DOSSIER_REMINDER);
 }
 
 #[derive(Debug, Deserialize)]
@@ -714,6 +760,12 @@ fn render_memu_node(node: &MemuNode) -> String {
         lines.push("Older version (read-only).".into());
         if !node.successor_ids.is_empty() {
             lines.push(format!("Read the newer record with get_atom: {}", node.successor_handles().join(", ")));
+        }
+    } else if !node.memory_links.is_empty() {
+        lines.push("Memory links (other memory's day):".into());
+        for link in &node.memory_links {
+            lines.push(format!("[M{}] {} [M{}] ({})", link.from, link.relation, link.to,
+                link.day.as_deref().unwrap_or("day unknown")));
         }
     }
     for dossier in &node.dossier_usages {
@@ -1394,6 +1446,7 @@ pub enum MemuCommittedChange {
     EntityCreated { entity: serde_json::Value },
     EntityMerged { keep_id: String, duplicate_id: String },
     MentionChanged { node: serde_json::Value },
+    MemoryLinkChanged { from: i64, relation: String, to: i64, action: String },
     Created { node: serde_json::Value },
     Updated {
         node: serde_json::Value,
@@ -1401,6 +1454,58 @@ pub enum MemuCommittedChange {
         memory_id: Option<String>,
     },
     Deleted { id: String, by_agent: bool },
+}
+
+async fn execute_memory_link(
+    args: &serde_json::Value, config: &MemuToolConfig, on_event: &ChatEventCallback,
+) -> Result<String, EditAtomError> {
+    let action = args["action"].as_str().filter(|a| matches!(*a, "add" | "remove"))
+        .ok_or_else(|| "Choose add or remove.".to_string())?;
+    let relation = args["relation"].as_str().filter(|r| MEMORY_LINK_RELATIONS.contains(r))
+        .ok_or_else(|| "Choose a relation from the memory link table.".to_string())?;
+    let reference = |key: &str| args[key].as_str().and_then(chat_memory_ref)
+        .ok_or_else(|| format!("Use the memory's [M#] for {key}."));
+    let (from, to) = (reference("from")?, reference("to")?);
+    if from == to {
+        return Err("Choose two different memories.".to_string().into());
+    }
+    if args.as_object().is_some_and(|fields| fields.len() != 4) {
+        return Err("Use only action, relation, from and to.".to_string().into());
+    }
+    let url = memu_tool_url(config, &["integration", "atomic", "memory-links"])?;
+    let request = reqwest::Client::new().post(url).timeout(Duration::from_secs(30))
+        .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
+        .json(&json!({"action":action, "relation":relation, "from":from, "to":to}));
+
+    #[derive(Deserialize)]
+    struct Receipt {
+        from: i64,
+        relation: String,
+        to: i64,
+        changed: bool,
+        dossier_usages: Vec<MemuDossierUsage>,
+    }
+    let response = send_memory_mutation(request, "set_memory_link").await?;
+    let Some(saved) = response.json::<Receipt>().await.ok().filter(|saved| {
+        saved.relation == relation && ((saved.from, saved.to) == (from, to)
+            || matches!(relation, "parallels" | "conflicts_with") && (saved.from, saved.to) == (to, from))
+    }) else {
+        return Ok("Link request accepted, but its receipt is unavailable. Reread both memories with get_atom. Do not repeat this change.".into());
+    };
+    let mut result = json!({
+        "action":action, "relation":relation, "changed":saved.changed,
+        "from":format!("[M{}]", saved.from), "to":format!("[M{}]", saved.to),
+    });
+    if saved.changed {
+        on_event(ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::MemoryLinkChanged {
+                from: saved.from, relation: saved.relation, to: saved.to, action: action.into(),
+            },
+            user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
+        });
+        add_dossier_feedback(&mut result, &saved.dossier_usages);
+    }
+    Ok(result.to_string())
 }
 
 async fn execute_merge_entities(
@@ -1573,9 +1678,16 @@ async fn execute_file_memory(
         .query(&[("user_id", &config.user_id), ("soul_id", &config.soul_id)])
         .json(&json!({"dossier_version":version}));
     let response = send_memory_mutation(request, "file_memory").await?;
+    let mut feedback = String::new();
     let version = match response.json::<serde_json::Value>().await {
         Ok(node) if node["id"] == category => {
             let version = dossier_version(category, node["updated_at"].as_str());
+            if action == Some("attach") && node["members"].as_array().is_some_and(|members| {
+                members.iter().any(|member| member["id"] == memory && member["cited"] == false)
+            }) {
+                let name = node["label"].as_str().unwrap_or_default();
+                feedback = format!("\nFiled in (not cited): {name} ({category})\n{DOSSIER_REMINDER}");
+            }
             on_event(ChatEvent::MemuCommitted {
                 change: MemuCommittedChange::Updated {
                     node, previous_summary: None, memory_id: Some(memory),
@@ -1594,7 +1706,7 @@ async fn execute_file_memory(
         Some(version) => format!("dossier_version: {version}"),
         None => format!("Receipt unavailable. Read the dossier with get_atom before changing it again. Do not repeat this {operation}."),
     };
-    Ok(format!("{verb} {} {preposition} {}\n{receipt}", args["atom_id"], args["category_id"]))
+    Ok(format!("{verb} {} {preposition} {}\n{receipt}{feedback}", args["atom_id"], args["category_id"]))
 }
 
 struct EditAtomResult {
@@ -1602,7 +1714,7 @@ struct EditAtomResult {
     memory_ref: Option<i64>,
     saved_updated_at: Option<String>,
     saved_source: Option<serde_json::Value>,
-    citing_dossiers: Vec<String>,
+    dossier_usages: Vec<MemuDossierUsage>,
 }
 
 async fn execute_edit_atom(
@@ -1720,7 +1832,7 @@ async fn execute_edit_atom(
         // A missed receipt or notification must not turn a committed edit into a retry.
         let mut saved_updated_at = None;
         let mut saved_source = None;
-        let mut citing_dossiers = Vec::new();
+        let mut dossier_usages = Vec::new();
         let mut result_summary = if endpoint == "memory" {
             summary.clone()
         } else {
@@ -1743,15 +1855,12 @@ async fn execute_edit_atom(
                     }
                     saved_source = Some(source);
                 }
+                let saved_day = parse_optional_string_arg(&node, "happened_at");
+                if endpoint == "memory" && (wording_changed || (day.is_some() && saved_day != existing.happened_at)) {
+                    dossier_usages = serde_json::from_value(node["dossier_usages"].clone()).unwrap_or_default();
+                }
                 if day.is_some() {
-                    let saved = parse_optional_string_arg(&node, "happened_at");
-                    if saved != existing.happened_at {
-                        citing_dossiers = node["dossier_usages"].as_array().into_iter().flatten()
-                            .filter(|usage| usage["cited"] == true)
-                            .filter_map(|usage| Some(format!("{} ({})", usage["name"].as_str()?, usage["id"].as_str()?)))
-                            .collect();
-                    }
-                    existing.happened_at = saved;
+                    existing.happened_at = saved_day;
                 }
                 if let Some(saved_summary) = node["summary"].as_str() {
                     result_summary = saved_summary.to_string();
@@ -1775,7 +1884,7 @@ async fn execute_edit_atom(
             atom: memu_node_to_atom(existing),
             saved_updated_at,
             saved_source,
-            citing_dossiers,
+            dossier_usages,
         }));
     }
 
@@ -1826,7 +1935,7 @@ async fn execute_edit_atom(
         on_embedding_event,
     );
 
-    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None, saved_source: None, citing_dossiers: vec![] }))
+    Ok(Some(EditAtomResult { atom, memory_ref: None, saved_updated_at: None, saved_source: None, dossier_usages: vec![] }))
 }
 
 // ==================== System Prompt ====================
@@ -2204,6 +2313,12 @@ fn recap_messages(
                 json!(format!("Created {marker}"))
             } else if call.tool_name == "create_entity" {
                 json!(text.unwrap_or("completed"))
+            } else if call.tool_name == "set_memory_link" {
+                match text.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()) {
+                    Some(saved) => json!({"from":saved["from"], "relation":saved["relation"],
+                        "to":saved["to"], "changed":saved["changed"]}),
+                    None => json!("unknown"),
+                }
             } else if call.tool_name == "merge_entities" {
                 if call.tool_input["action"] == "apply" {
                     json!(text.unwrap_or("completed"))
@@ -2820,8 +2935,8 @@ impl ChatToolSession {
         if known.is_some_and(|index| !same_input(&self.tool_calls_record[index])) {
             return Err("This tool call ID already identifies a different request".to_string());
         }
-        // Fresh relationship calls reach the server, which rechecks the dossier receipt for filing.
-        if (tool_name == "file_memory" && existing.is_some())
+        // A new relationship call can intentionally reverse an intervening action.
+        if (matches!(tool_name, "file_memory" | "set_memory_link") && existing.is_some())
             || matches!(tool_name, "edit_atom" | "delete_memory" | "create_entity")
             || (tool_name == "merge_entities" && tool_args["action"] == "apply")
             || (tool_name == "create_atom" && self.memu_tool_config.is_some()) {
@@ -3096,11 +3211,14 @@ impl ChatToolSession {
                             let index = self.add_citation(id.clone(), None,
                                 node["summary"].as_str().unwrap_or_default().chars().take(200).collect(), Some(reference));
                             let marker = citation_marker(index, Some(reference));
+                            let mut result = format!("Created {marker}");
+                            if node["happened_at"].is_null() {
+                                result.push_str("\nNo day recorded. Set the day with edit_atom if known; otherwise leave it blank.");
+                            }
                             (self.on_event)(ChatEvent::MemuCommitted {
                                 user_id: config.user_id.clone(), soul_id: config.soul_id.clone(),
                                 change: MemuCommittedChange::Created { node },
                             });
-                            let mut result = format!("Created {marker}");
                             let mut count = 1;
                             match fetch_similar_chat_memories(&config, &id).await {
                                 Ok(neighbors) => {
@@ -3179,7 +3297,7 @@ impl ChatToolSession {
                 )
                 .await
                 {
-                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at, saved_source, citing_dossiers })) => {
+                    Ok(Some(EditAtomResult { atom, memory_ref, saved_updated_at, saved_source, dossier_usages })) => {
                         if self.memu_tool_config.is_none() {
                             (self.on_event)(ChatEvent::AtomUpdated {
                                 conversation_id: self.conversation_id.clone(),
@@ -3203,6 +3321,7 @@ impl ChatToolSession {
                             result["citation"] = json!(marker);
                         }
                         if self.memu_tool_config.is_some() {
+                            add_dossier_feedback(&mut result, &dossier_usages);
                             if let Some(updated_at) = saved_updated_at {
                                 if let Some(version) = dossier_version(&atom.atom.id, Some(&updated_at)) {
                                     result["dossier_version"] = json!(version);
@@ -3216,10 +3335,6 @@ impl ChatToolSession {
                                     }
                                     if tool_args.get("day").is_some() {
                                         result["day"] = json!(atom.atom.published_at.as_deref().and_then(|s| s.get(..10)));
-                                        if !citing_dossiers.is_empty() {
-                                            result["citing_dossiers"] = json!(citing_dossiers);
-                                            result["reminder"] = json!("Check these dossiers and correct the old date in their prose if it appears.");
-                                        }
                                     }
                                 }
                             } else {
@@ -3245,13 +3360,19 @@ impl ChatToolSession {
                     }
                 }
             }
-            "file_memory" => {
-                match execute_file_memory(&tool_args, self.memu_tool_config.as_ref().expect("integrated tool"), &self.on_event).await {
+            "file_memory" | "set_memory_link" => {
+                let config = self.memu_tool_config.as_ref().expect("integrated tool");
+                let result = if tool_name == "set_memory_link" {
+                    execute_memory_link(&tool_args, config, &self.on_event).await
+                } else {
+                    execute_file_memory(&tool_args, config, &self.on_event).await
+                };
+                match result {
                     Ok(result) => (result, 1, false),
                     Err(EditAtomError::Failed(error)) => (format!("Error: {error}"), 0, true),
                     Err(EditAtomError::OutcomeUnknown(error)) => {
                         outcome_unknown = true;
-                        (format!("Dossier membership change outcome unknown: {error}. Do not repeat this change."), 0, true)
+                        (format!("{tool_name} outcome unknown: {error}. Reread with get_atom. Do not repeat this change."), 0, true)
                     }
                 }
             }
@@ -4751,6 +4872,7 @@ mod tests {
         });
         let filed = session.execute("file", "file_memory", file_args.clone()).await.unwrap();
         assert!(!filed.is_error, "{}", filed.content);
+        assert!(!filed.content.contains(DOSSIER_REMINDER));
         assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
             change: MemuCommittedChange::Updated { node, memory_id: Some(memory_id), previous_summary: None },
             user_id, soul_id,
@@ -4777,6 +4899,7 @@ mod tests {
         let detach_args = detach(saved["dossier_version"].as_str().unwrap());
         let detached = session.execute("detach", "file_memory", detach_args.clone()).await.unwrap();
         assert!(!detached.is_error && detached.content.starts_with("Detached "));
+        assert!(!detached.content.contains(DOSSIER_REMINDER));
         assert_eq!(receipt(&detached.content), format!("category:c1@{detached_at}"));
         assert!(matches!(rx.try_recv().unwrap(), ChatEvent::MemuCommitted {
             change: MemuCommittedChange::Updated { node, memory_id: Some(memory_id), previous_summary: None },
@@ -4851,6 +4974,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot())).expect(1).mount(&server).await;
         let mut saved = m42_snapshot();
         saved["summary"] = json!("Edited fictional text");
+        saved["dossier_usages"] = json!([{"id":"category:c2","name":"Travel","cited":false}]);
         Mock::given(method("PATCH")).and(path(format!("/memory/{M42_ID}")))
             .and(query_param("user_id", "TestOwner")).and(query_param("soul_id", "TestSoul"))
             .and(body_json(json!({"summary":"Edited fictional text",
@@ -4899,6 +5023,8 @@ mod tests {
         let edited: serde_json::Value = serde_json::from_str(&edit.content).unwrap();
         assert_eq!(edited["atom_id"], "[M42]");
         assert_eq!(edited["snippet"], "Edited fictional text");
+        assert_eq!(edited["filed_not_cited"], json!(["Travel (category:c2)"]));
+        assert_eq!(edited["reminder"], DOSSIER_REMINDER);
         assert!(!edit.content.contains(M42_ID));
         let delete = session.execute("delete-m42", "delete_memory", json!({
             "atom_id":"[M42]", "updated_at":M42_UPDATED_AT
@@ -7424,13 +7550,14 @@ mod tests {
                 assert!(!first.is_error);
                 if status == 201 {
                     assert_eq!(first.content.lines().next(), Some("Created [M42]"));
+                    assert!(first.content.contains("No day recorded."));
                     if similar_status == Some(200) {
                         assert!(first.content.contains("Similar memories (suggestions only):"));
                         assert!(first.content.contains("[M43] The dish tracks a pulsar."));
                         assert!(first.content.contains("[M44] A telescope can map radio sources."));
                         assert!(!first.content.contains("memory:") && !first.content.contains("Not citable"));
                     } else {
-                        assert_eq!(first.content, "Created [M42]");
+                        assert!(!first.content.contains("Similar memories"));
                     }
                 } else {
                     assert!(first.content.contains("reference is unavailable"));
@@ -7696,6 +7823,7 @@ mod tests {
         assert_eq!(result["memory_type"], "knowledge");
         assert_eq!(result["updated_at"], "2026-01-02T12:00:00Z");
         assert_eq!(result["citing_dossiers"], json!(["Harbor (category:c1)"]));
+        assert_eq!(result["filed_not_cited"], json!(["Travel (category:c2)"]));
         assert!(result["reminder"].is_string());
     }
 
@@ -7782,6 +7910,7 @@ mod tests {
             historical: true,
             successor_ids: vec!["memory:newer".into()],
             successor_refs: HashMap::from([("memory:newer".into(), "[M43]".into())]),
+            memory_links: vec![],
             dossier_usages: vec![MemuDossierUsage {
                 id: "category:c2".to_string(),
                 name: "Sketches".to_string(),
@@ -7821,6 +7950,134 @@ mod tests {
 
         assert_eq!(atom.tags[0].id, "category:c1");
         assert_eq!(atom.tags[0].name, "Core");
+    }
+
+    #[tokio::test]
+    async fn filing_identifies_the_uncited_member_in_the_saved_dossier() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{method, path}};
+        let server = MockServer::start().await;
+        let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        scoped_m42_lookup().respond_with(ResponseTemplate::new(200).set_body_json(m42_snapshot()))
+            .expect(1).mount(&server).await;
+        Mock::given(method("PUT")).and(path(format!("/category/category:c1/memory/{M42_ID}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"category:c1","label":"Harbor","updated_at":M42_UPDATED_AT,
+                "members":[{"id":"memory:other","cited":true},{"id":M42_ID,"cited":false}]
+            }))).expect(1).mount(&server).await;
+        let callback: ChatEventCallback = Arc::new(|_| {});
+        let reply = execute_file_memory(&json!({
+            "atom_id":"[M42]","category_id":"category:c1","dossier_version":C1_VERSION
+        }), &config, &callback).await.unwrap();
+        assert!(reply.contains("Filed in (not cited): Harbor (category:c1)"));
+        assert!(reply.contains(DOSSIER_REMINDER));
+    }
+
+    #[tokio::test]
+    async fn memory_links_use_scoped_refs_and_replay_only_the_original_call() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{body_json, method, path, query_param}};
+        const TOOL: &str = "set_memory_link";
+        assert!(!get_tools(false).iter().any(|tool| tool.name == TOOL));
+        let dir = TempDir::new().unwrap();
+        let core = AtomicCore::open_or_create(dir.path().join("memory-links.db")).unwrap();
+        let conv = core.create_conversation(&[], None, Some(("TestOwner", "TestSoul"))).await.unwrap();
+        let cid = &conv.conversation.id;
+        let msg = core.save_message(cid, "user", "Review the harbor memories").await.unwrap();
+        let server = MockServer::start().await;
+        let config = MemuToolConfig { base_url: server.uri(), user_id: "TestOwner".into(), soul_id: "TestSoul".into() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observe = move |event| {
+            if let ChatEvent::MemuCommitted { change, user_id, soul_id } = event {
+                assert_eq!((user_id.as_str(), soul_id.as_str()), ("TestOwner", "TestSoul"));
+                tx.send(change).unwrap();
+            }
+        };
+        let mut session = core.chat_tool_session(cid, &msg.id, HashMap::new(), config.clone(), None, None,
+            observe.clone()).await.unwrap();
+        let args = |action: &str, relation: &str| json!({
+            "action":action, "relation":relation, "from":"[M42]", "to":"[M43]"
+        });
+        let add = args("add", "evolved_into");
+        for (key, value) in [
+            ("from", json!("memory:42")), ("to", json!(43)), ("to", json!("[M42]")),
+            ("action", json!("replace")), ("relation", json!("superseded_by")),
+            ("relation", json!("merged_into")), ("updated_at", json!(M42_UPDATED_AT)),
+        ] {
+            let mut invalid = add.clone();
+            invalid[key] = value;
+            let id = format!("bad-{key}-{}", invalid[key]);
+            assert!(session.execute(&id, TOOL, invalid).await.unwrap().is_error);
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let mut snapshot = m42_snapshot();
+        snapshot["memory_links"] = json!([
+            {"from":42,"relation":"evolved_into","to":43,"day":"2026-06-18"},
+            {"from":42,"relation":"evolved_into","to":44,"day":null},
+            {"from":41,"relation":"evokes","to":42,"day":"2026-06-15"}
+        ]);
+        scoped_m42_lookup().and(query_param("include_ignored_mentions", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(snapshot))
+            .expect(1).mount(&server).await;
+        let read = session.execute("read", "get_atom", json!({"atom_id":"[M42]"})).await.unwrap();
+        assert!(read.content.contains("[M42] evolved_into [M43] (2026-06-18)"));
+        assert!(read.content.contains("[M42] evolved_into [M44] (day unknown)"));
+        assert!(read.content.contains("[M41] evokes [M42] (2026-06-15)"));
+        assert!(!read.content.contains("Similar"));
+        let post = || Mock::given(method("POST")).and(path("/integration/atomic/memory-links"))
+            .and(query_param("user_id","TestOwner")).and(query_param("soul_id","TestSoul"));
+        for relation in MEMORY_LINK_RELATIONS {
+            let (from, to) = if matches!(relation, "parallels" | "conflicts_with") { (43, 42) } else { (42, 43) };
+            for action in ["add", "remove"] {
+                let repeated = relation == "evolved_into" && action == "add";
+                post().and(body_json(json!({"action":action,"relation":relation,"from":42,"to":43})))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "from":from,"relation":relation,"to":to,"changed":true,
+                        "dossier_usages":[{"name":"Harbor","id":"category:h","cited":true},
+                                          {"name":"Routes","id":"category:r","cited":false}]
+                    }))).expect(if repeated { 2 } else { 1 }).mount(&server).await;
+                let id = format!("{action}-{relation}");
+                let reply = session.execute(&id, TOOL, args(action, relation)).await.unwrap();
+                assert!(!reply.is_error, "{}", reply.content);
+                let receipt: serde_json::Value = serde_json::from_str(&reply.content).unwrap();
+                assert_eq!(receipt["from"], format!("[M{from}]"));
+                assert_eq!(receipt["to"], format!("[M{to}]"));
+                assert_eq!(receipt["changed"], true);
+                assert_eq!(receipt["citing_dossiers"], json!(["Harbor (category:h)"]));
+                assert_eq!(receipt["filed_not_cited"], json!(["Routes (category:r)"]));
+                assert_eq!(receipt["reminder"], DOSSIER_REMINDER);
+                assert!(matches!(rx.try_recv().unwrap(), MemuCommittedChange::MemoryLinkChanged {
+                    from: a, relation: r, to: b, action: verb,
+                } if a == from && b == to && r == relation && verb == action));
+            }
+        }
+        drop(session);
+        let mut resumed = core.chat_tool_session(cid, &msg.id, HashMap::new(), config, None, None, observe).await.unwrap();
+        let replay = resumed.execute("add-evolved_into", TOOL, add.clone()).await.unwrap();
+        assert!(!replay.is_error && rx.try_recv().is_err());
+        assert!(!resumed.execute("fresh-add", TOOL, add.clone()).await.unwrap().is_error);
+        assert!(rx.try_recv().is_ok());
+        for (target, status) in [(44, 200), (45, 409), (46, 500)] {
+            post().and(body_json(json!({"action":"add","relation":"evolved_into","from":42,"to":target})))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "from":42,"relation":"evolved_into","to":target,"changed":false,"dossier_usages":[]
+                }))).expect(1).mount(&server).await;
+            let mut request = add.clone();
+            request["to"] = json!(format!("[M{target}]"));
+            let reply = resumed.execute(&format!("add-{target}"), TOOL, request).await;
+            match status {
+                200 => assert!(reply.unwrap().content.contains("\"changed\":false")),
+                409 => assert!(reply.unwrap().is_error),
+                _ => assert!(reply.err().unwrap().contains("unknown")),
+            }
+        }
+        assert!(resumed.execute("blocked", TOOL, add).await.is_err());
+        assert!(rx.try_recv().is_err());
+        assert!(resumed.finish().tool_calls.last().unwrap().outcome_unknown());
+        let conversation = core.get_conversation(cid).await.unwrap().unwrap();
+        let recap = recap_messages(&conversation, "close-out");
+        let digest = recap.last().unwrap().content.as_deref().unwrap();
+        assert!(digest.contains("\"changed\":false") && digest.contains("\"relation\":\"evolved_into\""));
+        assert!(!digest.contains(DOSSIER_REMINDER) && !digest.contains("category:h"));
+        server.verify().await;
     }
 
     #[tokio::test]

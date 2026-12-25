@@ -95,7 +95,7 @@ export interface MemoryCreatedEvent {
   soul_id: string;
 }
 
-export function matchesMemoryScope({ user_id, soul_id }: MemoryCreatedEvent): boolean {
+export function matchesMemoryScope({ user_id, soul_id }: Pick<MemoryCreatedEvent, 'user_id' | 'soul_id'>): boolean {
   const identity = currentIdentity();
   return identity !== null && identity.userId === user_id && identity.soulId === soul_id;
 }

@@ -369,6 +369,14 @@ pub enum ServerEvent {
         user_id: String,
         soul_id: String,
     },
+    MemuMemoryLinkChanged {
+        from: i64,
+        relation: String,
+        to: i64,
+        action: String,
+        user_id: String,
+        soul_id: String,
+    },
     MemuMemoryEdited {
         atom: serde_json::Value,
         user_id: String,
@@ -542,6 +550,7 @@ impl ServerEvent {
             | Self::MemuMemoryCreated { user_id, soul_id, .. }
             | Self::MemuEntityCreated { user_id, soul_id, .. }
             | Self::MemuEntityMerged { user_id, soul_id, .. }
+            | Self::MemuMemoryLinkChanged { user_id, soul_id, .. }
             | Self::MemuMemoryEdited { user_id, soul_id, .. }
             | Self::MemuMemoryDeleted {
                 user_id, soul_id, ..
@@ -577,6 +586,9 @@ impl ServerEvent {
             }
             MemuCommittedChange::EntityMerged { keep_id, duplicate_id } => {
                 Self::MemuEntityMerged { keep_id, duplicate_id, user_id, soul_id }
+            }
+            MemuCommittedChange::MemoryLinkChanged { from, relation, to, action } => {
+                Self::MemuMemoryLinkChanged { from, relation, to, action, user_id, soul_id }
             }
             MemuCommittedChange::Created { node } => Self::MemuMemoryCreated {
                 atom: atom_from_node(&node), user_id, soul_id,
@@ -959,6 +971,21 @@ mod tests {
         let wire = serde_json::to_value(event).unwrap();
         assert_eq!(wire["type"], "MemuEntityCreated");
         assert_eq!(wire["entity"], created);
+    }
+
+    #[test]
+    fn memory_link_event_stays_in_its_owner_and_soul() {
+        let event = ServerEvent::from_chat(atomic_core::ChatEvent::MemuCommitted {
+            change: MemuCommittedChange::MemoryLinkChanged {
+                from: 42, relation: "causes".into(), to: 43, action: "remove".into(),
+            },
+            user_id: "owner".into(), soul_id: "soul".into(),
+        }, "workspace".into(), None).unwrap();
+        assert_eq!(event.owner(), Some(("owner", "soul")));
+        assert_eq!(serde_json::to_value(event).unwrap(), serde_json::json!({
+            "type":"MemuMemoryLinkChanged", "from":42, "relation":"causes", "to":43,
+            "action":"remove", "user_id":"owner", "soul_id":"soul",
+        }));
     }
 
     #[test]
